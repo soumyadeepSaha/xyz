@@ -26,7 +26,7 @@ a checkout that degrades instead of falling over, and a catalog that reflects sh
 6. **notification-worker** – consumes order events, idempotent sends.
 7. **ops-copilot** – ingests logs + metrics, answers "why did checkout errors spike at 20:03?", exposes MCP tools.
 
-## Milestones (one commit series each)
+## Milestones (one commit series each) — all delivered ✅
 
 1. Plan, scaffold, shared libs (db, redis, logger, metrics, auth, event bus).
 2. Inventory service + outbox relay + TTL sweeper + concurrency test (zero oversell).
@@ -38,3 +38,9 @@ a checkout that degrades instead of falling over, and a catalog that reflects sh
 8. k6 load test + Node load runner + evidence; chaos test.
 9. Bonus: nearest-store fulfilment, restock suggestions, Kubernetes/Helm.
 10. Docs: architecture, consistency model, races, 10x analysis.
+
+## Status
+
+All mandatory items (M1–M7), both good-to-haves (G1 chaos, G2 DLQ + replay) and all three bonuses
+(nearest-store fulfilment, restock suggestions, Helm/Kubernetes) are implemented, tested and documented.
+See README.md for the requirement → code map and loadtest/results/RESULTS.md for numbers.
