@@ -53,6 +53,7 @@ export const config = {
     dbPool: num('CHECKOUT_DB_POOL', 30),
   },
   payment: {
+    apiKey: str('PAYMENT_API_KEY', 'sk_test_blinkut'),
     declineRate: num('PAYMENT_DECLINE_RATE', 0.05),
     dropRate: num('PAYMENT_DROP_RATE', 0.1),
     duplicateRate: num('PAYMENT_DUPLICATE_RATE', 0.1),
