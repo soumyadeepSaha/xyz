@@ -1,18 +1,211 @@
-# Dhamaka — zero-oversell flash-sale engine
+<div align="center">
 
-> *Zero oversell. Zero meltdown. Every unit sold exactly once.* Built for Blinkut's festival flash sale (binary: `blinkut`).
+# 💥 Dhamaka
 
-8 PM, festival night: 50,000 units of 20 hot products across 500 dark stores. This repo rebuilds the core so it
+### Zero-oversell flash-sale engine for Blinkut's festival spike
+
+*Every unit sold exactly once. Load shed, never dropped on the floor.*
+
+![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)
+![Postgres](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
+![Redis](https://img.shields.io/badge/Redis_Streams-7-DC382D?logo=redis&logoColor=white)
+![sqlc](https://img.shields.io/badge/sqlc-pgx%2Fv5-6E4AFF)
+![goose](https://img.shields.io/badge/migrations-goose-555)
+![oversell](https://img.shields.io/badge/oversell-0-brightgreen)
+![load](https://img.shields.io/badge/k6-1427_req%2Fs_·_p95_11.9ms-brightgreen)
+![chaos](https://img.shields.io/badge/chaos_test-0_events_lost-brightgreen)
+
+</div>
+
+8 PM, festival night: 50,000 units of 20 hot products across 500 dark stores. Dhamaka rebuilds the core so it
 **never oversells**, **sheds load instead of falling over**, and keeps **app stock within ~1 s of the shelf**.
+(The binary is called `blinkut`, matching the brief.)
 
-```
-client ──► gateway ──► inventory (stock truth, TTL reservations) ──outbox──► Redis Streams ──► catalog (CQRS read model)
-              │                                                                         └──► notification worker
-              └──► checkout (saga: hold → pay → confirm | release | refund) ◄── signed webhooks ── payment provider (mock)
-ops-copilot: scrapes metrics + reads structured logs → answers "why did checkout errors spike at 20:03?" (HTTP + MCP)
+| Result (GitHub Actions, reproducible) | |
+|---|---|
+| Throughput, flash scenario | **1,427 req/s**, p95 **11.9 ms**, reserve p95 **4.8 ms**, error rate **0** |
+| Units sold vs. stock | **2,000 / 2,000**, oversell **0** (audited from the DB, k6 threshold `== 0`) |
+| Full checkout run | ~280 orders/s; every order settled (CONFIRMED or FAILED, none stuck) |
+| Chaos: SIGKILL a consumer mid-flow | produced 1161 · applied 1161 · **lost 0** |
+
+## Contents
+[Architecture](#architecture) · [Life of an order](#life-of-an-order) · [Zero oversell](#zero-oversell-one-statement) ·
+[Reservation states](#reservation-states) · [Saga](#checkout-saga-and-compensation) · [Events](#events-outbox--streams--read-model) ·
+[Spike protection](#spike-protection) · [AI ops copilot](#observability-and-ai-ops-copilot) · [Tech stack](#tech-stack) ·
+[Quick start](#quick-start) · [Requirement map](#how-each-requirement-is-met)
+
+## Architecture
+
+![Architecture](docs/images/architecture.png)
+
+```mermaid
+flowchart LR
+    C[Clients<br/>app · k6] -->|JWT| GW
+    PSP[payment-mock<br/>signed webhooks] -->|webhook| GW
+    subgraph GW[gateway · the only public door]
+      direction TB
+      A1[auth] --> A2[rate limit + waiting room] --> A3[breakers + bulkhead]
+    end
+    GW --> INV[(inventory<br/>stock truth)]
+    GW --> CHK[(checkout<br/>orders + saga)]
+    GW --> CAT[(catalog<br/>read model)]
+    CHK -->|hold · confirm · release| INV
+    CHK -->|pay| PSP
+    INV -. outbox .-> RS{{Redis Streams<br/>16 partitions}}
+    CHK -. outbox .-> RS
+    RS --> CAT
+    RS --> NOT[notification worker]
+    OPS[ops-copilot<br/>metrics + logs → RCA] -.-> GW
 ```
 
-| | |
+Seven services plus the broker, each with its own Postgres schema. Postgres decides every sale; Redis carries
+events, limits and cache. The full reasoning (consistency model, hardest race, broker choice, what breaks first at 10x)
+is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Life of an order
+
+![Order sequence](docs/images/order-sequence.png)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as Client
+    participant G as gateway
+    participant I as inventory
+    participant K as checkout
+    participant P as payment
+    participant N as notification
+    U->>G: POST /api/cart/reserve
+    G->>I: one SQL statement
+    I-->>U: reservation_id (or 409 sold out)
+    U->>G: POST /api/checkout (Idempotency-Key)
+    G->>K: claim key
+    K->>I: hold reservation
+    K-->>U: order PENDING_PAYMENT
+    K-)P: pay (async)
+    P->>G: POST /api/payments/webhook (X-Signature)
+    G->>K: verify · dedupe · lock order
+    K->>I: confirm (reserved → sold)
+    K-)N: order.confirmed event
+    U->>G: GET /api/orders/:id → CONFIRMED
+```
+
+## Zero oversell: one statement
+
+```mermaid
+flowchart TD
+    R[reserve qty for store:product] --> S["UPDATE stock SET available = available - qty<br/>WHERE available >= qty"]
+    S -->|1 row updated| OK[INSERT reservation ACTIVE<br/>+ INSERT outbox event<br/>same statement, same commit]
+    S -->|0 rows| SO[409 sold out]
+    OK --> DB[(CHECK available >= 0<br/>CHECK available + reserved + sold = total)]
+```
+
+The decrement, the reservation and the outbox row are one CTE, so there is no read-then-write gap to race in.
+Under READ COMMITTED, concurrent updates on the same row queue on its lock and re-check `available >= qty`
+against the latest version. Two database CHECK constraints make an oversell impossible even if code were wrong.
+Tested with 3,000 concurrent reserves against 250 units: exactly 250 succeed.
+
+## Reservation states
+
+![Reservation state machine](docs/images/reservation-states.png)
+
+```mermaid
+stateDiagram-v2
+    [*] --> ACTIVE: reserve
+    ACTIVE --> HELD: checkout hold
+    ACTIVE --> EXPIRED: TTL passes (sweeper, SKIP LOCKED)
+    HELD --> CONFIRMED: payment ok
+    HELD --> RELEASED: payment failed / timed out
+    HELD --> EXPIRED: safety net
+    CONFIRMED --> [*]
+    RELEASED --> [*]
+    EXPIRED --> [*]
+```
+
+Every arrow is a single SQL statement that moves the reservation, the stock counters and the outbox together.
+A unit ends sold or back on the shelf, never both.
+
+## Checkout saga and compensation
+
+```mermaid
+flowchart TD
+    A[POST /api/checkout + Idempotency-Key] --> B{key seen before?}
+    B -->|yes| R[return the stored response]
+    B -->|no| H[hold reservation]
+    H -->|failed / expired| X[409, nothing to undo]
+    H -->|ok| O[order PENDING_PAYMENT<br/>payment_deadline set]
+    O --> P[charge via PSP, async]
+    P --> W{signed webhook}
+    W -->|bad signature| E[401, ignored]
+    W -->|duplicate event id| D[200, no-op]
+    W -->|succeeded| C{reservation still held?}
+    C -->|yes| CF[confirm → order CONFIRMED]
+    C -->|no, late money| RF[refund → order FAILED]
+    W -->|declined| RL[release stock → order FAILED]
+    O -->|deadline passes, no webhook| RC[recovery worker:<br/>query PSP, then confirm or release]
+```
+
+## Events: outbox → streams → read model
+
+![Event pipeline](docs/images/event-pipeline.png)
+
+```mermaid
+flowchart LR
+    T[(business row + outbox row<br/>one transaction)] --> RL[outbox relay<br/>leader via Redis lease]
+    RL -->|XADD, key = store:product| ST{{16 stream partitions}}
+    ST --> CG[consumer group<br/>partition leases · XAUTOCLAIM]
+    CG -->|apply once<br/>dedupe event_id + version guard| RM[(catalog read model)]
+    RM --> CA[cache + sold-out flag invalidated]
+    CG -->|5 failed tries| DLQ[(dlq:group)]
+    DLQ -->|blinkut dlq replay| ST
+    T -. blinkut replay rebuild .-> RM
+```
+
+At-least-once delivery plus idempotent consumers gives effectively-once application. Same product → same
+partition → in order. A dead consumer's pending events are reclaimed by the next lease holder.
+
+## Spike protection
+
+![Spike protection](docs/images/spike-protection.png)
+
+```mermaid
+flowchart TD
+    Q[POST /api/cart/reserve] --> F1{in-flight cap}
+    F1 -->|full| X1[429 overloaded · Retry-After]
+    F1 --> F2{sold-out flag}
+    F2 -->|set| X2[409 sold out, DB untouched]
+    F2 --> F3{per-user token bucket}
+    F3 -->|empty| X3[429 rate_limited · Retry-After]
+    F3 --> F4{FIFO waiting room}
+    F4 -->|not your turn| X4[429 waiting_room · position + ETA]
+    F4 --> F5{circuit breaker}
+    F5 -->|open| X5[429 shedding_load]
+    F5 --> F6{per-SKU bulkhead}
+    F6 -->|queue full| X6[429 backpressure]
+    F6 --> SQL[one SQL statement → 200 or 409]
+```
+
+Checks 2–4 run as one Redis Lua script (one round-trip). Reads never touch inventory: the catalog serves from an
+L1/L2 cache invalidated by events, with stale-if-error. Settlement (webhooks, confirms) has its own DB pool and HTTP
+lanes, so a browse storm cannot starve payments.
+
+## Observability and AI ops copilot
+
+```mermaid
+flowchart LR
+    SV[every service] -->|/metrics| SC[scraper → ops.metric_points]
+    SV -->|JSON logs + correlation id| LG[Redis stream ops:logs → log signatures]
+    DEP[deploys / config changes] --> CE[change events]
+    SC & LG & CE --> RCA[rules engine RCA]
+    RCA --> LLM[Claude tool use<br/>optional]
+    RCA --> UI[dashboard /dashboard]
+    RCA --> MCP[MCP server · blinkut mcp]
+```
+
+Ask it *"why did checkout errors spike at 20:03?"* and it compares windows, finds the new error signature and the
+change that preceded it, and answers with evidence.
+
+| More detail | |
 |---|---|
 | Architecture, consistency model, hardest race, broker choice, 10x analysis | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | Event schemas | [docs/EVENTS.md](docs/EVENTS.md) · [contracts/events](contracts/events) |
