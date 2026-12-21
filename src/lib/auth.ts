@@ -26,10 +26,19 @@ export async function issueUserToken(userId: string, role: UserClaims['role'] = 
     .sign(userKey);
 }
 
+// Verified-token cache: HMAC verification on every request is the gateway's biggest CPU cost at peak.
+const userCache = new Map<string, { claims: UserClaims; exp: number }>();
+
 export async function verifyUserToken(token: string): Promise<UserClaims> {
+  const now = Date.now();
+  const hit = userCache.get(token);
+  if (hit && hit.exp > now) return hit.claims;
   const { payload } = await jwtVerify(token, userKey, { issuer: 'blinkut-gateway' });
   if (payload.typ !== 'user' || !payload.sub) throw new Error('invalid token type');
-  return { sub: payload.sub, role: (payload.role as UserClaims['role']) ?? 'customer' };
+  const claims: UserClaims = { sub: payload.sub, role: (payload.role as UserClaims['role']) ?? 'customer' };
+  if (userCache.size > 100_000) userCache.clear();
+  userCache.set(token, { claims, exp: Math.min((payload.exp ?? 0) * 1000, now + 5 * 60_000) });
+  return claims;
 }
 
 // Cache internal tokens per (caller,audience,user) for a few seconds — signing on every hop is wasteful.

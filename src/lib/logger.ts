@@ -43,7 +43,7 @@ const opsSink = new Writable({
       if (!line) continue;
       const m = /"level":(\d+)/.exec(line);
       const level = m ? Number(m[1]) : 30;
-      const isHttpError = /"status":(4\d\d|5\d\d)/.test(line);
+      const isHttpError = /"status":5\d\d/.test(line);
       if (level >= 40 || isHttpError || /"ship":true/.test(line) || Math.random() < config.ops.logSampleRate) shipLine(line);
     }
     cb();

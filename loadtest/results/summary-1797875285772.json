@@ -1,0 +1,318 @@
+{
+ "report": {
+  "base_url": "http://localhost:8080",
+  "product": "diwali-sweets-box",
+  "stock": 500,
+  "peak_target_rps": 1000,
+  "requests_total": 42698,
+  "requests_per_sec": 774,
+  "p95_ms_all": 871.7,
+  "p95_ms_reserve": 772.6,
+  "p99_ms_reserve": 1209.1,
+  "error_rate": 0,
+  "reserve_ok": 522,
+  "reserve_sold_out_409": 31001,
+  "reserve_shed_429": 2864,
+  "checkout_ok": 522,
+  "units_reserved_by_clients": 522,
+  "units_sold_confirmed": 500,
+  "oversell_count": 0
+ },
+ "k6": {
+  "iterations": {
+   "type": "counter",
+   "contains": "default",
+   "values": {
+    "count": 42125,
+    "rate": 763.6096417888515
+   }
+  },
+  "http_reqs": {
+   "type": "counter",
+   "contains": "default",
+   "values": {
+    "count": 42698,
+    "rate": 773.9965456403652
+   }
+  },
+  "http_req_duration": {
+   "type": "trend",
+   "contains": "time",
+   "values": {
+    "max": 7203.341512,
+    "avg": 189.35653587627147,
+    "p(50)": 7.3395325,
+    "p(95)": 871.7195721,
+    "p(99)": 3492.033711099999
+   }
+  },
+  "reserve_shed_429": {
+   "contains": "default",
+   "values": {
+    "count": 2864,
+    "rate": 51.91639202571562
+   },
+   "type": "counter"
+  },
+  "http_req_failed": {
+   "type": "rate",
+   "contains": "default",
+   "values": {
+    "rate": 0,
+    "passes": 0,
+    "fails": 42698
+   }
+  },
+  "data_sent": {
+   "contains": "data",
+   "values": {
+    "rate": 306008.2480792699,
+    "count": 16881135
+   },
+   "type": "counter"
+  },
+  "server_errors": {
+   "type": "rate",
+   "contains": "default",
+   "values": {
+    "rate": 0,
+    "passes": 0,
+    "fails": 42647
+   },
+   "thresholds": {
+    "rate<0.01": {
+     "ok": true
+    }
+   }
+  },
+  "http_req_duration{expected_response:true}": {
+   "type": "trend",
+   "contains": "time",
+   "values": {
+    "max": 7203.341512,
+    "avg": 189.35653587627147,
+    "p(50)": 7.3395325,
+    "p(95)": 871.7195721,
+    "p(99)": 3492.033711099999
+   }
+  },
+  "checks": {
+   "type": "rate",
+   "contains": "default",
+   "values": {
+    "rate": 1,
+    "passes": 50,
+    "fails": 0
+   }
+  },
+  "oversell_count": {
+   "type": "gauge",
+   "contains": "default",
+   "values": {
+    "value": 0,
+    "min": 0,
+    "max": 0
+   },
+   "thresholds": {
+    "value==0": {
+     "ok": true
+    }
+   }
+  },
+  "reserve_ok": {
+   "type": "counter",
+   "contains": "default",
+   "values": {
+    "count": 522,
+    "rate": 9.462415027033366
+   }
+  },
+  "vus": {
+   "values": {
+    "value": 0,
+    "min": 0,
+    "max": 831
+   },
+   "type": "gauge",
+   "contains": "default"
+  },
+  "checkout_ok": {
+   "type": "counter",
+   "contains": "default",
+   "values": {
+    "count": 522,
+    "rate": 9.462415027033366
+   }
+  },
+  "reserve_latency": {
+   "type": "trend",
+   "contains": "time",
+   "values": {
+    "avg": 152.26758621057374,
+    "p(50)": 6.494858,
+    "p(95)": 772.5578419999978,
+    "p(99)": 1209.1045654599998,
+    "max": 7203.341512
+   }
+  },
+  "reserved_units": {
+   "type": "counter",
+   "contains": "default",
+   "values": {
+    "count": 522,
+    "rate": 9.462415027033366
+   }
+  },
+  "http_req_waiting": {
+   "type": "trend",
+   "contains": "time",
+   "values": {
+    "avg": 188.77225254224874,
+    "p(50)": 7.2093425,
+    "p(95)": 870.8167501000001,
+    "p(99)": 3469.554218899973,
+    "max": 7200.772038
+   }
+  },
+  "http_req_receiving": {
+   "type": "trend",
+   "contains": "time",
+   "values": {
+    "p(99)": 1.286429219999999,
+    "max": 218.286986,
+    "avg": 0.192435334441896,
+    "p(50)": 0.0340905,
+    "p(95)": 0.3740510000000001
+   }
+  },
+  "http_req_tls_handshaking": {
+   "type": "trend",
+   "contains": "time",
+   "values": {
+    "p(95)": 0,
+    "p(99)": 0,
+    "max": 0,
+    "avg": 0,
+    "p(50)": 0
+   }
+  },
+  "http_req_duration{scenario:flash}": {
+   "type": "trend",
+   "contains": "time",
+   "values": {
+    "p(99)": 3320.367144640008,
+    "max": 7203.341512,
+    "avg": 182.27925496026634,
+    "p(50)": 6.73118,
+    "p(95)": 927.93811725
+   },
+   "thresholds": {
+    "p(95)<500": {
+     "ok": false
+    }
+   }
+  },
+  "http_req_blocked": {
+   "type": "trend",
+   "contains": "time",
+   "values": {
+    "avg": 7.086917949318464,
+    "p(50)": 0.004764,
+    "p(95)": 0.013342900000000038,
+    "p(99)": 56.790890919999555,
+    "max": 3079.908898
+   }
+  },
+  "reserve_sold_out": {
+   "type": "counter",
+   "contains": "default",
+   "values": {
+    "count": 31001,
+    "rate": 561.9623146610371
+   }
+  },
+  "http_req_sending": {
+   "type": "trend",
+   "contains": "time",
+   "values": {
+    "avg": 0.3918479995784367,
+    "p(50)": 0.016004,
+    "p(95)": 0.13146835000000026,
+    "p(99)": 4.608792689999994,
+    "max": 306.630159
+   }
+  },
+  "iteration_duration": {
+   "type": "trend",
+   "contains": "time",
+   "values": {
+    "avg": 199.35460588211396,
+    "p(50)": 7.311399,
+    "p(95)": 878.1528547999997,
+    "p(99)": 4182.223184160011,
+    "max": 7220.145965
+   }
+  },
+  "data_received": {
+   "values": {
+    "count": 20097969,
+    "rate": 364320.5438284497
+   },
+   "type": "counter",
+   "contains": "data"
+  },
+  "http_req_connecting": {
+   "type": "trend",
+   "contains": "time",
+   "values": {
+    "avg": 6.786120790481988,
+    "p(50)": 0,
+    "p(95)": 0,
+    "p(99)": 45.00097516999983,
+    "max": 3079.842431
+   }
+  },
+  "vus_max": {
+   "type": "gauge",
+   "contains": "default",
+   "values": {
+    "value": 918,
+    "min": 258,
+    "max": 918
+   }
+  },
+  "dropped_iterations": {
+   "type": "counter",
+   "contains": "default",
+   "values": {
+    "rate": 88.3702552812024,
+    "count": 4875
+   }
+  },
+  "orders_confirmed_units": {
+   "type": "gauge",
+   "contains": "default",
+   "values": {
+    "max": 500,
+    "value": 500,
+    "min": 500
+   }
+  },
+  "http_req_duration{scenario:browse}": {
+   "values": {
+    "avg": 221.36218866890732,
+    "p(50)": 21.567798,
+    "p(95)": 583.2553483499996,
+    "p(99)": 4838.92676638,
+    "max": 7084.852162
+   },
+   "thresholds": {
+    "p(95)<250": {
+     "ok": false
+    }
+   },
+   "type": "trend",
+   "contains": "time"
+  }
+ }
+}

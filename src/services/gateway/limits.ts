@@ -53,10 +53,61 @@ end
 local pos = math.ceil(ticket - served)
 return {0, pos, tostring(pos / rate), ticket}`;
 
+/**
+ * Edge admission for the reserve hot path in ONE Redis round-trip:
+ *   1. sold-out fast path (final answer, cheapest) -> {'soldout'}
+ *   2. per-user token bucket                       -> {'rate', retry}
+ *   3. FIFO waiting room (flash SKUs only)          -> {'queue', position, retry, ticket}
+ *   -> {'ok'}
+ */
+const EDGE = `
+local soldK, rlK, seqK, servedK, tsK, ticketK = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6]
+if redis.call('EXISTS', soldK) == 1 then return {'soldout'} end
+local rate = tonumber(ARGV[1]); local burst = tonumber(ARGV[2]); local flash = ARGV[3] == '1'
+local wrRate = tonumber(ARGV[4]); local wrBurst = tonumber(ARGV[5]); local ttl = 900
+local t = redis.call('TIME'); local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local b = redis.call('HMGET', rlK, 'tk', 'ts')
+local tokens = tonumber(b[1]); local ts = tonumber(b[2])
+if tokens == nil then tokens = burst; ts = now end
+tokens = math.min(burst, tokens + math.max(0, now - ts) / 1000 * rate)
+if tokens < 1 then
+  redis.call('HSET', rlK, 'tk', tostring(tokens), 'ts', tostring(now)); redis.call('PEXPIRE', rlK, math.ceil(burst / rate * 1000) + 1000)
+  return {'rate', tostring((1 - tokens) / rate)}
+end
+redis.call('HSET', rlK, 'tk', tostring(tokens - 1), 'ts', tostring(now)); redis.call('PEXPIRE', rlK, math.ceil(burst / rate * 1000) + 1000)
+if not flash then return {'ok'} end
+local seq = tonumber(redis.call('GET', seqK) or '0')
+local served = tonumber(redis.call('GET', servedK) or '0')
+local lastRaw = redis.call('GET', tsK)
+if not lastRaw then served = seq + wrBurst else served = math.min(seq + wrBurst, served + math.max(0, now - tonumber(lastRaw)) / 1000 * wrRate) end
+redis.call('SET', servedK, tostring(served), 'EX', ttl); redis.call('SET', tsK, tostring(now), 'EX', ttl)
+local ticket = tonumber(redis.call('GET', ticketK) or '0')
+if ticket == 0 then
+  seq = redis.call('INCR', seqK); redis.call('EXPIRE', seqK, ttl); ticket = seq
+  redis.call('SET', ticketK, ticket, 'EX', ttl)
+end
+if ticket <= served then redis.call('DEL', ticketK); return {'ok'} end
+local pos = math.ceil(ticket - served)
+return {'queue', pos, tostring(pos / wrRate), ticket}`;
+
+export type EdgeDecision = { kind: 'ok' } | { kind: 'soldout' } | { kind: 'rate'; retryAfter: number } | { kind: 'queue'; position: number; retryAfter: number; ticket: number };
+
 export class Limiter {
   constructor(private r: Redis) {
     r.defineCommand('tokenBucket', { numberOfKeys: 1, lua: TOKEN_BUCKET });
     r.defineCommand('waitingRoom', { numberOfKeys: 4, lua: WAITING_ROOM });
+    r.defineCommand('edgeAdmit', { numberOfKeys: 6, lua: EDGE });
+  }
+
+  async edge(sku: string, userId: string, flash: boolean, userRate: number, userBurst: number, wrRate: number, wrBurst: number): Promise<EdgeDecision> {
+    const k = `wr:${sku}`;
+    const r = (await (this.r as any).edgeAdmit(`soldout:${sku}`, `rl:user:${userId}:reserve`, `${k}:seq`, `${k}:served`, `${k}:ts`, `${k}:t:${userId}`, userRate, userBurst, flash ? '1' : '0', wrRate, wrBurst)) as any[];
+    switch (r[0]) {
+      case 'soldout': return { kind: 'soldout' };
+      case 'rate': return { kind: 'rate', retryAfter: Number(r[1]) };
+      case 'queue': return { kind: 'queue', position: Number(r[1]), retryAfter: Number(r[2]), ticket: Number(r[3]) };
+      default: return { kind: 'ok' };
+    }
   }
 
   async take(key: string, rate: number, burst: number, cost = 1): Promise<{ allowed: boolean; retryAfter: number }> {

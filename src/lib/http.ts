@@ -79,8 +79,11 @@ export function createService(name: string, opts: { internalAuth?: boolean; body
     const dur = Number(process.hrtime.bigint() - (req.startNs ?? process.hrtime.bigint())) / 1e9;
     metrics.httpRequests.inc({ method: req.method, route, status: String(status) });
     metrics.httpDuration.observe({ method: req.method, route, code_class: `${Math.floor(status / 100)}xx` }, dur);
-    if (status >= 400 || Math.random() < HTTP_LOG_SAMPLE) {
-      const lvl = status >= 500 ? 'error' : status >= 400 && status !== 404 && status !== 409 && status !== 429 ? 'warn' : 'info';
+    // 5xx and unexpected 4xx are always logged; expected outcomes (2xx, 404 / 409 sold-out / 429 shed)
+    // are sampled — at peak they are thousands per second and RED metrics already count them.
+    const expected = status < 400 || status === 404 || status === 409 || status === 429;
+    if (!expected || Math.random() < HTTP_LOG_SAMPLE) {
+      const lvl = status >= 500 ? 'error' : !expected ? 'warn' : 'info';
       log[lvl]({ kind: 'http', method: req.method, route, status, duration_ms: Math.round(dur * 1000) }, 'request completed');
     }
   });

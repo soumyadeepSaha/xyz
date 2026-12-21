@@ -128,26 +128,9 @@ export async function startGateway() {
     return flash;
   };
 
-  const admitOrQueue = async (sku: string, userId: string, reply: any) => {
-    try {
-      const a = await limiter.admit(sku, userId, config.gateway.flashAdmitPerSec, config.gateway.flashAdmitBurst);
-      if (!a.admitted) {
-        wrGauge.inc({ result: 'queued' });
-        shed.inc({ reason: 'waiting_room' });
-        reply.header('x-waiting-room-position', String(a.position));
-        throw tooMany(Math.max(1, a.retryAfter), 'waiting_room', { position: a.position, ticket: a.ticket, eta_sec: Math.ceil(a.retryAfter) });
-      }
-      wrGauge.inc({ result: 'admitted' });
-    } catch (e) {
-      if (e instanceof AppError) throw e;
-      log.warn({ event: 'waiting_room_unavailable', err: (e as Error).message }, 'waiting room fail-open');
-    }
-  };
-
   app.post('/api/cart/reserve', async (req, reply) => {
     await authenticate(req);
     const user = req.user!.sub;
-    await rateLimit(`user:${user}:reserve`, config.gateway.userRps, config.gateway.userBurst, 'user');
     const b = (req.body ?? {}) as any;
     const storeId = b.store_id !== undefined ? String(b.store_id) : '';
     const productId = b.product_id !== undefined ? String(b.product_id) : '';
@@ -156,12 +139,28 @@ export async function startGateway() {
     if (!Number.isInteger(qty) || qty < 1 || qty > 10) throw badRequest('qty must be an integer between 1 and 10');
     const sku = `${storeId}:${productId}`;
 
-    // Sold-out fast path: set by the catalog projector when available hits 0 (2 s TTL, cleared on release).
-    if ((await redis.exists(`soldout:${sku}`).catch(() => 0)) === 1) {
-      shed.inc({ reason: 'sold_out_fast_path' });
-      throw new AppError(409, 'sold_out', 'product is sold out at this store', {}, { store_id: storeId, product_id: productId, available: 0 });
+    // One Redis round-trip: sold-out fast path -> per-user rate limit -> FIFO waiting room (flash SKUs).
+    try {
+      const d = await limiter.edge(sku, user, await isFlash(productId), config.gateway.userRps, config.gateway.userBurst, config.gateway.flashAdmitPerSec, config.gateway.flashAdmitBurst);
+      if (d.kind === 'soldout') {
+        shed.inc({ reason: 'sold_out_fast_path' });
+        throw new AppError(409, 'sold_out', 'product is sold out at this store', {}, { store_id: storeId, product_id: productId, available: 0 });
+      }
+      if (d.kind === 'rate') {
+        shed.inc({ reason: 'user' });
+        throw tooMany(d.retryAfter, 'rate_limited', { scope: 'user' });
+      }
+      if (d.kind === 'queue') {
+        wrGauge.inc({ result: 'queued' });
+        shed.inc({ reason: 'waiting_room' });
+        reply.header('x-waiting-room-position', String(d.position));
+        throw tooMany(Math.max(1, d.retryAfter), 'waiting_room', { position: d.position, ticket: d.ticket, eta_sec: Math.ceil(d.retryAfter) });
+      }
+      wrGauge.inc({ result: 'admitted' });
+    } catch (e) {
+      if (e instanceof AppError) throw e;
+      log.warn({ event: 'edge_admission_unavailable', err: (e as Error).message }, 'edge admission fail-open (inventory bulkhead still protects the DB)');
     }
-    if (await isFlash(productId)) await admitOrQueue(sku, user, reply);
     if (breaker('inventory').isOpen()) {
       shed.inc({ reason: 'inventory_circuit_open' });
       throw tooMany(2, 'shedding_load', { upstream: 'inventory' });
