@@ -1,0 +1,568 @@
+// Package gateway is the only public entry point. Defences on the hot path, cheapest first:
+// in-flight cap (local) -> JWT -> one Redis round-trip (sold-out fast path, per-user token bucket,
+// FIFO waiting room) -> circuit breaker -> inventory (per-SKU bulkhead, then the DB).
+// Every shed is 429 + Retry-After so well-behaved clients back off instead of hammering.
+package gateway
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
+
+	"github.com/soumyadeepSaha/xyz/internal/platform/apperr"
+	"github.com/soumyadeepSaha/xyz/internal/platform/auth"
+	"github.com/soumyadeepSaha/xyz/internal/platform/config"
+	"github.com/soumyadeepSaha/xyz/internal/platform/httpx"
+	"github.com/soumyadeepSaha/xyz/internal/platform/logx"
+	"github.com/soumyadeepSaha/xyz/internal/platform/metrics"
+	"github.com/soumyadeepSaha/xyz/internal/platform/reqctx"
+)
+
+type Service struct {
+	cfg      config.Config
+	rdb      *redis.Client
+	auth     *auth.Authority
+	limiter  *Limiter
+	client   *httpx.Client
+	server   *httpx.Server
+	log      *slog.Logger
+	m        *metrics.Registry
+	inflight atomic.Int64
+
+	mu          sync.Mutex
+	lastCatalog map[string]*httpx.Result
+	flashCache  map[string]flashEntry
+}
+
+type flashEntry struct {
+	flash bool
+	at    time.Time
+}
+
+func New(cfg config.Config, rdb *redis.Client, a *auth.Authority) *Service {
+	log := logx.New("gateway")
+	m := metrics.New("gateway")
+	s := &Service{
+		cfg: cfg, rdb: rdb, auth: a, limiter: &Limiter{rdb: rdb}, log: log, m: m,
+		server: httpx.NewServer("gateway", log, m, a, false),
+		client: httpx.NewClient("gateway", a, map[string]string{
+			"inventory": cfg.URLs.Inventory, "checkout": cfg.URLs.Checkout, "catalog": cfg.URLs.Catalog, "ops-copilot": cfg.URLs.Ops,
+		}, log),
+		lastCatalog: map[string]*httpx.Result{}, flashCache: map[string]flashEntry{},
+	}
+	s.client.Upstream = m.Histogram("upstream_request_seconds", "Service-to-service call latency (client side)", nil, "target", "code_class")
+	s.server.LogSample = cfg.HTTPLogSample
+	s.server.BodyLimit = 128 << 10
+	s.routes()
+	return s
+}
+
+func (s *Service) Run(ctx context.Context) error {
+	go func() {
+		<-ctx.Done()
+		c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = s.server.Shutdown(c)
+	}()
+	return s.server.Listen(s.cfg.Ports.Gateway)
+}
+
+func (s *Service) shed(reason string) {
+	s.m.Counter("gateway_shed_total", "Requests shed by the gateway", "reason").WithLabelValues(reason).Inc()
+}
+
+// guard wraps a handler with the global in-flight cap (backpressure before anything queues).
+func (s *Service) guard(h httpx.Handler) httpx.Handler {
+	g := s.m.Gauge("gateway_inflight", "In-flight requests")
+	return func(w http.ResponseWriter, r *http.Request) error {
+		if s.inflight.Add(1) > s.cfg.MaxInFlight {
+			s.inflight.Add(-1)
+			s.shed("inflight_cap")
+			return apperr.TooMany(1, "overloaded").WithDetails(map[string]any{"reason": "gateway in-flight cap reached"})
+		}
+		g.WithLabelValues().Set(float64(s.inflight.Load()))
+		defer s.inflight.Add(-1)
+		return h(w, r)
+	}
+}
+
+func (s *Service) routes() {
+	h := func(p string, fn httpx.Handler) { s.server.Handle(p, s.guard(fn)) }
+	h("GET /api/stores/{storeId}/products", s.products)
+	h("GET /api/stores/{storeId}/restock-suggestions", s.restock)
+	h("POST /api/cart/reserve", s.reserve)
+	h("POST /api/cart/reserve-nearest", s.reserveNearest)
+	h("GET /api/waiting-room/{storeId}/{productId}", s.waitingRoom)
+	h("POST /api/checkout", s.checkout)
+	h("GET /api/orders/{id}", s.order)
+	h("POST /api/payments/webhook", s.webhook)
+	h("POST /api/auth/token", s.token)
+	h("POST /api/eval/setup", s.evalSetup)
+	h("GET /api/eval/stats", s.evalStats)
+	h("POST /api/ops/ask", s.opsAsk)
+	h("GET /api/ops/summary", s.opsSummary)
+	s.server.Handle("GET /api/openapi.yaml", s.openapi)
+	s.server.Handle("GET /docs", s.docs)
+	s.server.Handle("GET /{$}", func(w http.ResponseWriter, r *http.Request) error {
+		return httpx.JSON(w, 200, map[string]string{"service": "blinkut-flash-sale", "docs": "/docs", "openapi": "/api/openapi.yaml"})
+	})
+}
+
+func (s *Service) authenticate(r *http.Request) (auth.User, error) {
+	h := r.Header.Get("Authorization")
+	if !strings.HasPrefix(h, "Bearer ") {
+		return auth.User{}, apperr.Unauthorized("missing bearer token")
+	}
+	u, err := s.auth.VerifyUser(strings.TrimPrefix(h, "Bearer "))
+	if err != nil {
+		return auth.User{}, apperr.Unauthorized("invalid or expired token")
+	}
+	*r = *r.WithContext(reqctx.WithUser(r.Context(), u.ID))
+	return u, nil
+}
+
+func clientIP(r *http.Request) string {
+	if xf := r.Header.Get("X-Forwarded-For"); xf != "" {
+		return strings.TrimSpace(strings.Split(xf, ",")[0])
+	}
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	return host
+}
+
+func (s *Service) rateLimit(ctx context.Context, key string, rate, burst float64, reason string) error {
+	ok, retry, err := s.limiter.Take(ctx, key, rate, burst)
+	if err != nil {
+		s.log.WarnContext(ctx, "rate limiter fail-open", "event", "rate_limiter_unavailable", "err", err.Error())
+		return nil
+	}
+	if !ok {
+		s.shed(reason)
+		return apperr.TooMany(retry, "rate_limited").WithDetails(map[string]any{"scope": reason})
+	}
+	return nil
+}
+
+// upstream converts transport failures into shed (429) or 503 responses with Retry-After.
+func (s *Service) upstream(ctx context.Context, target string, res *httpx.Result, err error) (*httpx.Result, error) {
+	if err == nil {
+		return res, nil
+	}
+	var ue *httpx.UpstreamError
+	if errors.As(err, &ue) {
+		s.shed(target + "_" + ue.Reason)
+		s.log.ErrorContext(ctx, "upstream "+target+" "+ue.Reason, "event", "upstream_failure", "target", target, "reason", ue.Reason, "err", ue.Error())
+		if ue.Reason == "circuit_open" {
+			return nil, apperr.TooMany(2, "shedding_load").WithDetails(map[string]any{"upstream": target})
+		}
+		return nil, apperr.Unavailable(target+"_unavailable", 1)
+	}
+	return nil, err
+}
+
+var created = map[int]int{201: 200} // contract: success is 200
+
+// ------------------------------------------------------------ catalog (public browse)
+
+func (s *Service) products(w http.ResponseWriter, r *http.Request) error {
+	if err := s.rateLimit(r.Context(), "ip:"+clientIP(r), s.cfg.IPRPS, s.cfg.IPBurst, "ip"); err != nil {
+		return err
+	}
+	storeID := r.PathValue("storeId")
+	res, err := s.client.Call(r.Context(), "catalog", "GET", "/internal/stores/"+url.PathEscape(storeID)+"/products", nil, httpx.CallOpts{Timeout: 1500 * time.Millisecond})
+	if err == nil && res.Status == 200 {
+		s.mu.Lock()
+		s.lastCatalog[storeID] = res
+		s.mu.Unlock()
+	}
+	if err != nil || res.Status >= 500 {
+		s.mu.Lock()
+		stale := s.lastCatalog[storeID]
+		s.mu.Unlock()
+		if stale != nil { // catalog stays up even if the catalog service is down
+			s.shed("catalog_stale")
+			w.Header().Set("X-Cache", "gateway-stale")
+			w.Header().Set("Content-Type", "application/json")
+			_, werr := w.Write(stale.Body)
+			return werr
+		}
+		if err != nil {
+			return apperr.Unavailable("catalog_unavailable", 1)
+		}
+	}
+	return httpx.Forward(w, res, nil)
+}
+
+func (s *Service) restock(w http.ResponseWriter, r *http.Request) error {
+	if _, err := s.authenticate(r); err != nil {
+		return err
+	}
+	path := "/internal/stores/" + url.PathEscape(r.PathValue("storeId")) + "/restock-suggestions"
+	if q := r.URL.RawQuery; q != "" {
+		path += "?" + q
+	}
+	res, err := s.call(r.Context(), "catalog", "GET", path, nil, httpx.CallOpts{})
+	if err != nil {
+		return err
+	}
+	return httpx.Forward(w, res, nil)
+}
+
+// call performs a service call and converts transport failures into shed/503 responses.
+func (s *Service) call(ctx context.Context, target, method, path string, body any, o httpx.CallOpts) (*httpx.Result, error) {
+	res, err := s.client.Call(ctx, target, method, path, body, o)
+	return s.upstream(ctx, target, res, err)
+}
+
+// ------------------------------------------------------------ reserve
+
+func (s *Service) isFlash(ctx context.Context, productID string) bool {
+	s.mu.Lock()
+	c, ok := s.flashCache[productID]
+	s.mu.Unlock()
+	if ok && time.Since(c.at) < 5*time.Second {
+		return c.flash
+	}
+	flash := true // default: treat as flash (safer)
+	if off, err := s.rdb.SIsMember(ctx, "flash:products:off", productID).Result(); err == nil {
+		flash = !off
+	}
+	s.mu.Lock()
+	s.flashCache[productID] = flashEntry{flash, time.Now()}
+	s.mu.Unlock()
+	return flash
+}
+
+type reserveIn struct {
+	StoreID   any `json:"store_id"`
+	ProductID any `json:"product_id"`
+	Qty       any `json:"qty"`
+}
+
+func asString(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	}
+	return ""
+}
+
+func asQty(v any) (int, bool) {
+	if v == nil {
+		return 1, true
+	}
+	f, ok := v.(float64)
+	if !ok || f != math.Trunc(f) || f < 1 || f > 10 {
+		return 0, false
+	}
+	return int(f), true
+}
+
+func (s *Service) reserve(w http.ResponseWriter, r *http.Request) error {
+	u, err := s.authenticate(r)
+	if err != nil {
+		return err
+	}
+	var in reserveIn
+	if err := httpx.Decode(r, &in); err != nil {
+		return err
+	}
+	storeID, productID := asString(in.StoreID), asString(in.ProductID)
+	qty, ok := asQty(in.Qty)
+	if storeID == "" || productID == "" {
+		return apperr.BadRequest("store_id and product_id are required")
+	}
+	if !ok {
+		return apperr.BadRequest("qty must be an integer between 1 and 10")
+	}
+	sku := storeID + ":" + productID
+	ctx := r.Context()
+	d, err := s.limiter.Edge(ctx, sku, u.ID, s.isFlash(ctx, productID), s.cfg.UserRPS, s.cfg.UserBurst, s.cfg.FlashAdmitPerSec, s.cfg.FlashAdmitBurst)
+	if err != nil {
+		s.log.WarnContext(ctx, "edge admission fail-open (inventory bulkhead still protects the DB)", "event", "edge_admission_unavailable", "err", err.Error())
+	} else {
+		wr := s.m.Counter("waiting_room_total", "Waiting room decisions", "result")
+		switch d.Kind {
+		case "soldout":
+			s.shed("sold_out_fast_path")
+			return apperr.Conflict("sold_out", "product is sold out at this store").WithDetails(map[string]any{"store_id": storeID, "product_id": productID, "available": 0})
+		case "rate":
+			s.shed("user")
+			return apperr.TooMany(d.RetryAfter, "rate_limited").WithDetails(map[string]any{"scope": "user"})
+		case "queue":
+			wr.WithLabelValues("queued").Inc()
+			s.shed("waiting_room")
+			w.Header().Set("X-Waiting-Room-Position", strconv.FormatInt(d.Position, 10))
+			return apperr.TooMany(math.Max(1, d.RetryAfter), "waiting_room").WithDetails(map[string]any{"position": d.Position, "ticket": d.Ticket, "eta_sec": math.Ceil(d.RetryAfter)})
+		default:
+			wr.WithLabelValues("admitted").Inc()
+		}
+	}
+	if s.client.Breaker("inventory").Open() {
+		s.shed("inventory_circuit_open")
+		return apperr.TooMany(2, "shedding_load").WithDetails(map[string]any{"upstream": "inventory"})
+	}
+	hdr := map[string]string{}
+	if k := r.Header.Get("Idempotency-Key"); k != "" {
+		hdr["Idempotency-Key"] = k
+	}
+	res, err := s.call(ctx, "inventory", "POST", "/internal/reservations",
+		map[string]any{"store_id": storeID, "product_id": productID, "qty": qty}, httpx.CallOpts{UserID: u.ID, Headers: hdr})
+	if err != nil {
+		return err
+	}
+	return httpx.Forward(w, res, created)
+}
+
+func (s *Service) reserveNearest(w http.ResponseWriter, r *http.Request) error {
+	u, err := s.authenticate(r)
+	if err != nil {
+		return err
+	}
+	if err := s.rateLimit(r.Context(), "user:"+u.ID+":reserve", s.cfg.UserRPS, s.cfg.UserBurst, "user"); err != nil {
+		return err
+	}
+	res, err := s.call(r.Context(), "inventory", "POST", "/internal/reservations/nearest", nil, httpx.CallOpts{UserID: u.ID, RawBody: httpx.Body(r)})
+	if err != nil {
+		return err
+	}
+	return httpx.Forward(w, res, created)
+}
+
+func (s *Service) waitingRoom(w http.ResponseWriter, r *http.Request) error {
+	u, err := s.authenticate(r)
+	if err != nil {
+		return err
+	}
+	storeID, productID := r.PathValue("storeId"), r.PathValue("productId")
+	in, pos, eta, err := s.limiter.Peek(r.Context(), storeID+":"+productID, u.ID, s.cfg.FlashAdmitPerSec)
+	if err != nil {
+		return err
+	}
+	return httpx.JSON(w, 200, map[string]any{"store_id": storeID, "product_id": productID, "in_queue": in, "position": pos, "eta_sec": math.Ceil(eta)})
+}
+
+// ------------------------------------------------------------ checkout + orders
+
+func (s *Service) checkout(w http.ResponseWriter, r *http.Request) error {
+	u, err := s.authenticate(r)
+	if err != nil {
+		return err
+	}
+	if err := s.rateLimit(r.Context(), "user:"+u.ID+":checkout", s.cfg.UserRPS, s.cfg.UserBurst, "user"); err != nil {
+		return err
+	}
+	key := r.Header.Get("Idempotency-Key")
+	if key == "" {
+		return apperr.BadRequest("Idempotency-Key header is required")
+	}
+	body := httpx.Body(r)
+	if len(body) == 0 {
+		body = []byte("{}")
+	}
+	res, err := s.call(r.Context(), "checkout", "POST", "/internal/checkout", nil,
+		httpx.CallOpts{UserID: u.ID, Timeout: 8 * time.Second, RawBody: body, Headers: map[string]string{"Idempotency-Key": key}})
+	if err != nil {
+		return err
+	}
+	return httpx.Forward(w, res, created)
+}
+
+func (s *Service) order(w http.ResponseWriter, r *http.Request) error {
+	u, err := s.authenticate(r)
+	if err != nil {
+		return err
+	}
+	path := "/internal/orders/" + url.PathEscape(r.PathValue("id"))
+	if r.URL.Query().Get("include") == "saga" {
+		path += "?include=saga"
+	}
+	res, err := s.call(r.Context(), "checkout", "GET", path, nil, httpx.CallOpts{UserID: u.ID})
+	if err != nil {
+		return err
+	}
+	return httpx.Forward(w, res, nil)
+}
+
+// webhook forwards the provider's raw body + signature verbatim; checkout verifies it. Own connection lane.
+func (s *Service) webhook(w http.ResponseWriter, r *http.Request) error {
+	if err := s.rateLimit(r.Context(), "ip:"+clientIP(r)+":webhook", 2000, 4000, "webhook_ip"); err != nil {
+		return err
+	}
+	sig := r.Header.Get("X-Signature")
+	if sig == "" {
+		return apperr.New(400, "invalid_signature", "missing X-Signature")
+	}
+	res, err := s.call(r.Context(), "checkout", "POST", "/internal/payments/webhook", nil,
+		httpx.CallOpts{RawBody: httpx.Body(r), Timeout: 10 * time.Second, Lane: "webhook", Headers: map[string]string{"X-Signature": sig}})
+	if err != nil {
+		return err
+	}
+	return httpx.Forward(w, res, nil)
+}
+
+// ------------------------------------------------------------ demo auth + eval hooks
+
+func (s *Service) token(w http.ResponseWriter, r *http.Request) error {
+	if !s.cfg.EvalEnabled && os.Getenv("DEMO_LOGIN") != "true" {
+		return apperr.NotFound("not found")
+	}
+	var in struct {
+		UserID string `json:"user_id"`
+		Role   string `json:"role"`
+	}
+	if err := httpx.Decode(r, &in); err != nil {
+		return err
+	}
+	if in.UserID == "" {
+		in.UserID = "user_" + uuid.NewString()[:8]
+	}
+	role := "customer"
+	if in.Role == "admin" {
+		role = "admin"
+	}
+	tok, err := s.auth.IssueUser(in.UserID, role, 12*time.Hour)
+	if err != nil {
+		return err
+	}
+	return httpx.JSON(w, 200, map[string]string{"user_id": in.UserID, "token": tok})
+}
+
+func (s *Service) evalSetup(w http.ResponseWriter, r *http.Request) error {
+	if !s.cfg.EvalEnabled {
+		return apperr.NotFound("not found")
+	}
+	var in map[string]any
+	if err := httpx.Decode(r, &in); err != nil {
+		return err
+	}
+	storeID, productID := asString(in["store_id"]), asString(in["product_id"])
+	stock, ok := in["stock"].(float64)
+	if storeID == "" || productID == "" || !ok || stock < 0 || stock != math.Trunc(stock) {
+		return apperr.BadRequest("store_id, product_id, stock required")
+	}
+	users := 0
+	if u, ok := in["users"].(float64); ok {
+		users = int(math.Max(0, math.Min(20000, u)))
+	}
+	seed := map[string]any{"store_id": storeID, "product_id": productID, "stock": int(stock)}
+	for _, k := range []string{"price_paise", "name", "is_flash", "lat", "lng"} {
+		if v, ok := in[k]; ok {
+			seed[k] = v
+		}
+	}
+	ctx := r.Context()
+	res, err := s.client.Call(ctx, "inventory", "POST", "/internal/seed", seed, httpx.CallOpts{Timeout: 10 * time.Second})
+	if err != nil {
+		return apperr.Unavailable("inventory_unavailable", 1)
+	}
+	if res.Status != 200 {
+		return apperr.New(res.Status, "seed_failed", string(res.Body))
+	}
+	// Fresh run: clear the sold-out hint and the SKU's waiting room.
+	sku := storeID + ":" + productID
+	s.rdb.Del(ctx, "soldout:"+sku, "wr:"+sku+":seq", "wr:"+sku+":served", "wr:"+sku+":ts")
+	if f, ok := in["is_flash"].(bool); ok && !f {
+		s.rdb.SAdd(ctx, "flash:products:off", productID)
+	} else {
+		s.rdb.SRem(ctx, "flash:products:off", productID)
+	}
+	s.mu.Lock()
+	delete(s.flashCache, productID)
+	s.mu.Unlock()
+	run := uuid.NewString()[:8]
+	out := make([]map[string]string, users)
+	for i := range out {
+		id := "u_" + run + "_" + strconv.Itoa(i+1)
+		tok, err := s.auth.IssueUser(id, "customer", 12*time.Hour)
+		if err != nil {
+			return err
+		}
+		out[i] = map[string]string{"id": id, "token": tok}
+	}
+	s.log.InfoContext(ctx, "eval setup complete", "event", "eval_setup", "store_id", storeID, "product_id", productID, "stock", int(stock), "users", users, "ship", true)
+	return httpx.JSON(w, 200, map[string]any{"store_id": storeID, "product_id": productID, "stock": int(stock), "users": out})
+}
+
+func (s *Service) evalStats(w http.ResponseWriter, r *http.Request) error {
+	if !s.cfg.EvalEnabled {
+		return apperr.NotFound("not found")
+	}
+	q := r.URL.Query()
+	if q.Get("store_id") == "" || q.Get("product_id") == "" {
+		return apperr.BadRequest("store_id and product_id required")
+	}
+	res, err := s.client.Call(r.Context(), "inventory", "GET", "/internal/stock/"+url.PathEscape(q.Get("store_id"))+"/"+url.PathEscape(q.Get("product_id")), nil, httpx.CallOpts{})
+	if err != nil {
+		return apperr.Unavailable("inventory_unavailable", 1)
+	}
+	return httpx.Forward(w, res, nil)
+}
+
+// ------------------------------------------------------------ ops copilot (proxied)
+
+func (s *Service) opsGuard(r *http.Request) error {
+	if t := s.cfg.OpsToken; t != "" && r.Header.Get("X-Ops-Token") != t && r.URL.Query().Get("token") != t {
+		return apperr.Forbidden("ops token required")
+	}
+	return nil
+}
+
+func (s *Service) opsAsk(w http.ResponseWriter, r *http.Request) error {
+	if err := s.opsGuard(r); err != nil {
+		return err
+	}
+	res, err := s.call(r.Context(), "ops-copilot", "POST", "/internal/ask", nil, httpx.CallOpts{RawBody: httpx.Body(r), Timeout: 60 * time.Second})
+	if err != nil {
+		return err
+	}
+	return httpx.Forward(w, res, nil)
+}
+
+func (s *Service) opsSummary(w http.ResponseWriter, r *http.Request) error {
+	if err := s.opsGuard(r); err != nil {
+		return err
+	}
+	path := "/internal/summary"
+	if q := r.URL.RawQuery; q != "" {
+		path += "?" + q
+	}
+	res, err := s.call(r.Context(), "ops-copilot", "GET", path, nil, httpx.CallOpts{})
+	if err != nil {
+		return err
+	}
+	return httpx.Forward(w, res, nil)
+}
+
+// ------------------------------------------------------------ docs
+
+func (s *Service) openapi(w http.ResponseWriter, r *http.Request) error {
+	for _, p := range []string{"contracts/openapi.yaml", "/app/contracts/openapi.yaml"} {
+		if b, err := os.ReadFile(p); err == nil {
+			w.Header().Set("Content-Type", "text/yaml")
+			_, err = w.Write(b)
+			return err
+		}
+	}
+	return apperr.NotFound("spec not found")
+}
+
+func (s *Service) docs(w http.ResponseWriter, r *http.Request) error {
+	w.Header().Set("Content-Type", "text/html")
+	_, err := w.Write([]byte(`<!doctype html><html><head><title>Blinkut API</title><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css"></head><body><div id="ui"></div><script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js"></script><script>SwaggerUIBundle({url:'/api/openapi.yaml',dom_id:'#ui'})</script></body></html>`))
+	return err
+}
