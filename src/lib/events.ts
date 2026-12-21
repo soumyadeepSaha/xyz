@@ -78,17 +78,8 @@ export function startOutboxRelay(o: { pool: pg.Pool; schema: string; log: Logger
   let leader = false;
   let wake: (() => void) | undefined;
 
-  // LISTEN/NOTIFY so the relay wakes on commit instead of polling at high frequency.
-  let listener: pg.PoolClient | undefined;
-  o.pool
-    .connect()
-    .then(async (c) => {
-      listener = c;
-      c.on('notification', () => wake?.());
-      await c.query(`LISTEN ${o.schema}_outbox`);
-    })
-    .catch((e) => o.log.warn({ err: e.message }, 'outbox LISTEN failed; falling back to polling'));
-
+  // No LISTEN/NOTIFY: NOTIFY takes a cluster-wide lock at commit, serialising every writer at peak.
+  // Under load the relay never idles (it drains in batches back-to-back); when idle it polls every 50 ms.
   const leaseTimer = setInterval(async () => {
     try {
       const was = leader;
@@ -123,7 +114,7 @@ export function startOutboxRelay(o: { pool: pg.Pool; schema: string; log: Logger
           await sleep(500);
         }
       }
-      if (n === 0) await new Promise<void>((res) => { wake = res; setTimeout(res, leader ? 200 : 1000); });
+      if (n === 0) await new Promise<void>((res) => { wake = res; setTimeout(res, leader ? 50 : 1000); });
     }
   };
   loop();
@@ -135,7 +126,6 @@ export function startOutboxRelay(o: { pool: pg.Pool; schema: string; log: Logger
       clearInterval(leaseTimer);
       clearInterval(backlogTimer);
       await r.eval(LEASE_RELEASE, 1, leaseKey, owner).catch(() => undefined);
-      listener?.release();
     },
   };
 }

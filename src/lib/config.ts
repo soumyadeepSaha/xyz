@@ -50,7 +50,7 @@ export const config = {
   checkout: {
     paymentTimeoutSec: num('PAYMENT_TIMEOUT_SEC', 45),
     recoveryIntervalMs: num('RECOVERY_INTERVAL_MS', 2000),
-    dbPool: num('CHECKOUT_DB_POOL', 30),
+    dbPool: num('CHECKOUT_DB_POOL', 60),
   },
   payment: {
     apiKey: str('PAYMENT_API_KEY', 'sk_test_blinkut'),

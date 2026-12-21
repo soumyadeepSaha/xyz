@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS checkout.orders (
   updated_at       timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS orders_pending_idx ON checkout.orders (payment_deadline) WHERE status = 'PENDING_PAYMENT';
+CREATE INDEX IF NOT EXISTS orders_unpaid_idx ON checkout.orders (created_at) WHERE status = 'PENDING_PAYMENT' AND payment_id IS NULL;
 CREATE INDEX IF NOT EXISTS orders_user_idx ON checkout.orders (user_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS checkout.idempotency_keys (
@@ -173,8 +174,7 @@ BEGIN
     EXECUTE format('CREATE TABLE IF NOT EXISTS %I.outbox (id bigserial PRIMARY KEY, event_id uuid NOT NULL UNIQUE, topic text NOT NULL, partition_key text NOT NULL, envelope jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), published_at timestamptz)', s);
     EXECUTE format('CREATE INDEX IF NOT EXISTS outbox_unpublished_idx ON %I.outbox (id) WHERE published_at IS NULL', s);
     EXECUTE format('CREATE INDEX IF NOT EXISTS outbox_pk_idx ON %I.outbox (partition_key, id)', s);
-    EXECUTE format($f$CREATE OR REPLACE FUNCTION %I.notify_outbox() RETURNS trigger LANGUAGE plpgsql AS $b$ BEGIN PERFORM pg_notify(%L, ''); RETURN NULL; END $b$ $f$, s, s || '_outbox');
+    -- (an earlier version used a NOTIFY trigger here; removed: NOTIFY serialises commits cluster-wide)
     EXECUTE format('DROP TRIGGER IF EXISTS outbox_notify ON %I.outbox', s);
-    EXECUTE format('CREATE TRIGGER outbox_notify AFTER INSERT ON %I.outbox FOR EACH STATEMENT EXECUTE FUNCTION %I.notify_outbox()', s, s);
   END LOOP;
 END $$;

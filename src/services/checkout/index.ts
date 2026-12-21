@@ -19,7 +19,8 @@ export async function startCheckout() {
   const kit = createService('checkout', { internalAuth: true });
   const { app, log, metrics } = kit;
   const pool = getPool('checkout', config.checkout.dbPool);
-  const saga = new CheckoutSaga(pool, log, metrics);
+  const settlePool = getPool('checkout-settlement', Number(process.env.CHECKOUT_SETTLE_DB_POOL ?? 30));
+  const saga = new CheckoutSaga(pool, log, metrics, settlePool);
   const webhooks = metrics.counter('payment_webhooks_received_total', 'Payment webhooks received', ['result']);
   const idem = metrics.counter('idempotency_total', 'Idempotency-Key outcomes', ['result']);
 
@@ -76,7 +77,7 @@ export async function startCheckout() {
       const { status, order } = await saga.start(userId, reservationId);
       const view = orderView(order);
       await pool.query(`UPDATE checkout.idempotency_keys SET status_code = $3, response = $4 WHERE user_id = $1 AND key = $2`, [userId, key, status, JSON.stringify(view)]);
-      log.info({ event: 'checkout_started', order_id: order.id, reservation_id: reservationId, status: order.status, ship: true }, 'checkout accepted');
+      log.info({ event: 'checkout_started', order_id: order.id, reservation_id: reservationId, status: order.status }, 'checkout accepted');
       return reply.status(status).send(view);
     } catch (e: any) {
       const st = e instanceof AppError ? e.status : 500;
@@ -132,7 +133,7 @@ export async function startCheckout() {
     };
     const r = await saga.onWebhook(evt);
     webhooks.inc({ result: r.outcome });
-    log.info({ event: 'webhook_processed', type: evt.type, event_id: evt.event_id, order_id: evt.order_id, outcome: r.outcome, ship: true }, 'payment webhook processed');
+    log.info({ event: 'webhook_processed', type: evt.type, event_id: evt.event_id, order_id: evt.order_id, outcome: r.outcome }, 'payment webhook processed');
     return reply.status(200).send({ received: true, outcome: r.outcome, order: r.order });
   });
 

@@ -65,7 +65,14 @@ export const orderView = (o: Order) => ({
 export class CheckoutSaga {
   readonly outcomes;
   readonly compensations;
-  constructor(private pool: pg.Pool, private log: Logger, metrics: Metrics) {
+  readonly stepTime;
+  /**
+   * @param pool   API pool (POST /checkout, reads)
+   * @param wpool  settlement pool (webhooks + recovery). Separate pools = bulkhead: a webhook storm that holds
+   *               order locks while it talks to inventory cannot starve new checkouts of connections.
+   */
+  constructor(private pool: pg.Pool, private log: Logger, metrics: Metrics, private wpool: pg.Pool = pool) {
+    this.stepTime = metrics.histogram('saga_step_seconds', 'Latency of each saga step', ['step'], [0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5]);
     this.outcomes = metrics.counter('checkout_orders_total', 'Orders reaching a status', ['status']);
     this.compensations = metrics.counter('saga_compensations_total', 'Saga compensations executed', ['kind']);
   }
@@ -120,6 +127,7 @@ export class CheckoutSaga {
     }
 
     const orderId = newId();
+    const tHold = this.stepTime.startTimer({ step: 'hold' });
     const holdSec = config.checkout.paymentTimeoutSec + config.inventory.holdGraceSec;
     let held: any;
     try {
@@ -141,7 +149,9 @@ export class CheckoutSaga {
       throw e;
     }
 
+    tHold();
     const amount = Number(held.price_paise) * Number(held.qty);
+    const tOrder = this.stepTime.startTimer({ step: 'create_order' });
     const order = await tx(this.pool, async (c) => {
       const { rows } = await c.query(
         `INSERT INTO checkout.orders (id, user_id, reservation_id, store_id, product_id, qty, amount_paise, status, payment_deadline)
@@ -154,30 +164,34 @@ export class CheckoutSaga {
       await this.step(c, orderId, 'hold_reservation', 'ok', { reservation_id: reservationId, hold_sec: holdSec });
       return rows[0] as Order;
     });
+    tOrder();
     if (!order) {
       const again = await this.pool.query(`SELECT * FROM checkout.orders WHERE reservation_id = $1`, [reservationId]);
       return { status: 200, order: again.rows[0] };
     }
     this.outcomes.inc({ status: 'PENDING_PAYMENT' });
-    const withPayment = await this.initiatePayment(order).catch((e) => {
+    // Payment initiation is asynchronous: the client already polls the order, so we don't make it wait for the
+    // provider round-trip. If this attempt fails (or the process dies), the recovery worker retries it.
+    this.initiatePayment(order).catch((e) => {
       this.log.warn({ event: 'payment_initiation_deferred', order_id: order.id, err: e.message }, 'payment initiation failed; recovery worker will retry');
-      return order;
     });
-    return { status: 201, order: withPayment };
+    return { status: 201, order };
   }
 
   async initiatePayment(o: Order): Promise<Order> {
+    const t = this.stepTime.startTimer({ step: 'create_payment' });
     const r = await payment('POST', '/v1/payments', { order_id: o.id, amount_paise: o.amount_paise, currency: o.currency, callback_url: config.urls.publicWebhook }, `order-${o.id}`);
     if (r.status >= 400) throw new Error(`payment create rejected: ${r.status} ${r.body?.error}`);
     const { rows } = await this.pool.query(`UPDATE checkout.orders SET payment_id = $2, updated_at = now() WHERE id = $1 AND payment_id IS NULL RETURNING *`, [o.id, r.body.id]);
     await this.step(this.pool, o.id, 'create_payment', 'ok', { payment_id: r.body.id });
+    t();
     return rows[0] ?? (await this.getOrder(o.id))!;
   }
 
   /* ------------------------------------------------------------ webhook */
 
   async onWebhook(evt: { event_id: string; type: string; order_id?: string; payment_id?: string; amount_paise?: number; failure_reason?: string }): Promise<{ outcome: string; order?: ReturnType<typeof orderView> }> {
-    return tx(this.pool, async (c) => {
+    return tx(this.wpool, async (c) => {
       const ins = await c.query(`INSERT INTO checkout.webhook_events (event_id, order_id, type) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, [evt.event_id, isUuid(evt.order_id) ? evt.order_id : null, evt.type]);
       if (ins.rowCount === 0) return { outcome: 'duplicate' };
       const { rows } = evt.order_id && isUuid(evt.order_id)
@@ -272,14 +286,14 @@ export class CheckoutSaga {
     let handled = 0;
     // 1) orders whose payment was never created (provider was down at checkout time)
     const noPay = await this.pool.query(
-      `SELECT * FROM checkout.orders WHERE status = 'PENDING_PAYMENT' AND payment_id IS NULL AND created_at < now() - interval '2 seconds' AND payment_deadline > now() LIMIT 50`,
+      `SELECT * FROM checkout.orders WHERE status = 'PENDING_PAYMENT' AND payment_id IS NULL AND created_at < now() - interval '3 seconds' AND payment_deadline > now() LIMIT 100`,
     );
     for (const o of noPay.rows) {
       await this.initiatePayment(o).then(() => handled++).catch(() => undefined);
     }
     // 2) orders past their deadline
     for (;;) {
-      const n = await tx(this.pool, async (c) => {
+      const n = await tx(this.wpool, async (c) => {
         const { rows } = await c.query(
           `SELECT * FROM checkout.orders WHERE status = 'PENDING_PAYMENT' AND payment_deadline < now() ORDER BY payment_deadline LIMIT 1 FOR UPDATE SKIP LOCKED`,
         );

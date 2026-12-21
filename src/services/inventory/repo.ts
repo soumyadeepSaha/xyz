@@ -152,65 +152,72 @@ export async function hold(pool: pg.Pool, a: { id: string; orderId: string; user
 }
 
 /**
+ * Reservation transition + stock move + outbox event in ONE statement (data-modifying CTE).
+ * The hot stock row is locked only for the duration of this statement — not across client round-trips —
+ * which is what keeps confirm/release from serialising behind each other on a flash SKU.
+ */
+async function transitionStmt(q: pg.Pool | Tx, a: { id: string; orderId?: string | null; to: 'CONFIRMED' | 'RELEASED' | 'EXPIRED'; reason?: string }) {
+  const sell = a.to === 'CONFIRMED';
+  const ev = makeEvent({
+    type: sell ? 'inventory.stock.sold' : a.to === 'EXPIRED' ? 'inventory.stock.expired' : 'inventory.stock.released',
+    producer: PRODUCER, aggregate_type: 'stock', aggregate_id: '', partition_key: '', sequence: 0, payload: {},
+  });
+  const { rows } = await q.query(
+    `WITH r AS (
+       UPDATE inventory.reservations
+          SET status = $2, order_id = CASE WHEN $2 = 'CONFIRMED' THEN COALESCE(order_id, $3::uuid) ELSE order_id END, updated_at = now()
+        WHERE id = $1 AND status IN ('ACTIVE','HELD') AND ($3::uuid IS NULL OR order_id IS NULL OR order_id = $3::uuid)
+        RETURNING id, store_id, product_id, qty, user_id, order_id
+     ), s AS (
+       UPDATE inventory.stock st
+          SET available = st.available + CASE WHEN $2 = 'CONFIRMED' THEN 0 ELSE r.qty END,
+              reserved  = st.reserved - r.qty,
+              sold      = st.sold + CASE WHEN $2 = 'CONFIRMED' THEN r.qty ELSE 0 END,
+              version   = st.version + 1, updated_at = now()
+         FROM r WHERE st.store_id = r.store_id AND st.product_id = r.product_id
+        RETURNING st.store_id, st.product_id, st.total, st.available, st.reserved, st.sold, st.version, st.price_paise
+     ), o AS (
+       INSERT INTO inventory.outbox (event_id, topic, partition_key, envelope)
+       SELECT $4, 'inventory', s.store_id || ':' || s.product_id,
+              $5::jsonb || jsonb_build_object(
+                'aggregate_id', s.store_id || ':' || s.product_id, 'partition_key', s.store_id || ':' || s.product_id, 'sequence', s.version,
+                'payload', jsonb_build_object('store_id', s.store_id, 'product_id', s.product_id, 'total', s.total, 'available', s.available,
+                  'reserved', s.reserved, 'sold', s.sold, 'version', s.version, 'reservation_id', r.id, 'order_id', r.order_id,
+                  'qty', r.qty, 'user_id', r.user_id, 'reason', $6::text))
+         FROM s, r
+       RETURNING id
+     )
+     SELECT r.*, s.price_paise FROM r, s, o`,
+    [a.id, a.to, a.orderId ?? null, ev.event_id, JSON.stringify({ ...ev, payload: undefined, aggregate_id: undefined, partition_key: undefined, sequence: undefined }), a.reason ?? null],
+  );
+  return rows[0] as (Reservation & { price_paise: number }) | undefined;
+}
+
+/**
  * HELD/ACTIVE -> CONFIRMED: reserved units become sold. Allowed even if the clock passed expires_at,
  * as long as the sweeper has not released the units yet — correctness is defined by state, not wall clock.
  */
 export async function confirm(pool: pg.Pool, a: { id: string; orderId: string }): Promise<TransitionResult> {
-  return tx(pool, async (c) => {
-    const { rows } = await c.query(
-      `UPDATE inventory.reservations SET status = 'CONFIRMED', order_id = COALESCE(order_id, $2), updated_at = now()
-        WHERE id = $1 AND status IN ('ACTIVE','HELD') AND (order_id IS NULL OR order_id = $2)
-        RETURNING *`,
-      [a.id, a.orderId],
-    );
-    if (!rows[0]) {
-      const r = await getReservation(c, a.id);
-      if (!r) return { kind: 'not_found' } as const;
-      if (r.status === 'CONFIRMED' && r.order_id === a.orderId) return { kind: 'ok', reservation: r, price_paise: 0, idempotent: true } as const;
-      return { kind: 'conflict', status: r.status, reason: `reservation_${r.status.toLowerCase()}` } as const;
-    }
-    const r: Reservation = rows[0];
-    const st = await c.query(
-      `UPDATE inventory.stock SET reserved = reserved - $3, sold = sold + $3, version = version + 1, updated_at = now()
-        WHERE store_id = $1 AND product_id = $2 RETURNING *`,
-      [r.store_id, r.product_id, r.qty],
-    );
-    await appendOutbox(c, 'inventory', 'inventory', stockEvent('inventory.stock.sold', st.rows[0], { reservation_id: r.id, order_id: a.orderId, qty: r.qty, user_id: r.user_id }));
-    return { kind: 'ok', reservation: r, price_paise: st.rows[0].price_paise } as const;
-  });
+  const r = await transitionStmt(pool, { id: a.id, orderId: a.orderId, to: 'CONFIRMED' });
+  if (r) return { kind: 'ok', reservation: r, price_paise: r.price_paise };
+  const cur = await getReservation(pool, a.id);
+  if (!cur) return { kind: 'not_found' };
+  if (cur.status === 'CONFIRMED' && cur.order_id === a.orderId) return { kind: 'ok', reservation: cur, price_paise: 0, idempotent: true };
+  return { kind: 'conflict', status: cur.status, reason: `reservation_${cur.status.toLowerCase()}` };
 }
 
 /** ACTIVE/HELD -> RELEASED|EXPIRED: units go back to available. Idempotent. */
 export async function release(pool: pg.Pool, a: { id: string; reason: string; expired?: boolean; orderId?: string }): Promise<TransitionResult> {
-  return tx(pool, async (c) => releaseIn(c, a));
+  return releaseIn(pool, a);
 }
 
-async function releaseIn(c: Tx, a: { id: string; reason: string; expired?: boolean; orderId?: string }): Promise<TransitionResult> {
-  const { rows } = await c.query(
-    `UPDATE inventory.reservations SET status = $2, updated_at = now()
-      WHERE id = $1 AND status IN ('ACTIVE','HELD') AND ($3::uuid IS NULL OR order_id IS NULL OR order_id = $3)
-      RETURNING *`,
-    [a.id, a.expired ? 'EXPIRED' : 'RELEASED', a.orderId ?? null],
-  );
-  if (!rows[0]) {
-    const r = await getReservation(c, a.id);
-    if (!r) return { kind: 'not_found' };
-    if (r.status === 'RELEASED' || r.status === 'EXPIRED') return { kind: 'ok', reservation: r, price_paise: 0, idempotent: true };
-    return { kind: 'conflict', status: r.status, reason: `reservation_${r.status.toLowerCase()}` };
-  }
-  const r: Reservation = rows[0];
-  const st = await c.query(
-    `UPDATE inventory.stock SET available = available + $3, reserved = reserved - $3, version = version + 1, updated_at = now()
-      WHERE store_id = $1 AND product_id = $2 RETURNING *`,
-    [r.store_id, r.product_id, r.qty],
-  );
-  await appendOutbox(c, 'inventory', 'inventory', stockEvent(a.expired ? 'inventory.stock.expired' : 'inventory.stock.released', st.rows[0], {
-    reservation_id: r.id,
-    qty: r.qty,
-    reason: a.reason,
-    order_id: r.order_id,
-  }));
-  return { kind: 'ok', reservation: r, price_paise: st.rows[0].price_paise };
+async function releaseIn(c: pg.Pool | Tx, a: { id: string; reason: string; expired?: boolean; orderId?: string }): Promise<TransitionResult> {
+  const r = await transitionStmt(c, { id: a.id, orderId: a.orderId, to: a.expired ? 'EXPIRED' : 'RELEASED', reason: a.reason });
+  if (r) return { kind: 'ok', reservation: r, price_paise: r.price_paise };
+  const cur = await getReservation(c, a.id);
+  if (!cur) return { kind: 'not_found' };
+  if (cur.status === 'RELEASED' || cur.status === 'EXPIRED') return { kind: 'ok', reservation: cur, price_paise: 0, idempotent: true };
+  return { kind: 'conflict', status: cur.status, reason: `reservation_${cur.status.toLowerCase()}` };
 }
 
 /** TTL sweeper: expires overdue reservations in small batches; SKIP LOCKED lets N replicas sweep concurrently. */

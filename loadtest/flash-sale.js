@@ -20,7 +20,7 @@ const BASE = __ENV.BASE_URL || 'http://localhost:8080';
 const STORE_ENV = __ENV.STORE_ID;
 const PRODUCT = __ENV.PRODUCT_ID || 'diwali-sweets-box';
 const STOCK = Number(__ENV.STOCK || 500);
-const USERS = Number(__ENV.USERS || 2000);
+const USERS = Number(__ENV.USERS || 1000); // setup data is copied into every VU: keep it modest
 const PEAK = Number(__ENV.PEAK_RPS || 1500);
 const BROWSE = Number(__ENV.BROWSE_RPS || 300);
 const DURATION = __ENV.DURATION || '60s';
@@ -40,11 +40,11 @@ http.setResponseCallback(http.expectedStatuses({ min: 200, max: 299 }, 409, 429)
 export const options = {
   setupTimeout: '120s',
   teardownTimeout: '120s',
-  discardResponseBodies: false,
+  discardResponseBodies: true, // keep the load generator lean; bodies are requested explicitly where needed
   scenarios: {
-    browse: { executor: 'constant-arrival-rate', exec: 'browse', rate: BROWSE, timeUnit: '1s', duration: DURATION, preAllocatedVUs: 50, maxVUs: 400 },
+    browse: { executor: 'constant-arrival-rate', exec: 'browse', rate: BROWSE, timeUnit: '1s', duration: DURATION, preAllocatedVUs: 30, maxVUs: 200 },
     flash: {
-      executor: 'ramping-arrival-rate', exec: 'flash', startRate: Math.ceil(PEAK / 10), timeUnit: '1s', preAllocatedVUs: 200, maxVUs: 2000,
+      executor: 'ramping-arrival-rate', exec: 'flash', startRate: Math.ceil(PEAK / 10), timeUnit: '1s', preAllocatedVUs: 150, maxVUs: 600,
       stages: [{ target: PEAK, duration: '10s' }, { target: PEAK, duration: DURATION }, { target: 0, duration: '5s' }],
     },
   },
@@ -59,7 +59,7 @@ export const options = {
 
 export function setup() {
   const STORE = STORE_ENV || `store-${Date.now() % 1000000}`;
-  const res = http.post(`${BASE}/api/eval/setup`, JSON.stringify({ store_id: STORE, product_id: PRODUCT, stock: STOCK, users: USERS }), { headers: { 'content-type': 'application/json' }, timeout: '120s' });
+  const res = http.post(`${BASE}/api/eval/setup`, JSON.stringify({ store_id: STORE, product_id: PRODUCT, stock: STOCK, users: USERS }), { headers: { 'content-type': 'application/json' }, timeout: '120s', responseType: 'text' });
   check(res, { 'setup 200': (r) => r.status === 200 });
   return { users: res.json('users'), store: STORE };
 }
@@ -73,7 +73,7 @@ export function flash(data) {
   const u = data.users[Math.floor(Math.random() * data.users.length)];
   const headers = { 'content-type': 'application/json', authorization: `Bearer ${u.token}` };
   const qty = 1;
-  const r = http.post(`${BASE}/api/cart/reserve`, JSON.stringify({ store_id: data.store, product_id: PRODUCT, qty }), { headers, tags: { name: 'POST /api/cart/reserve' } });
+  const r = http.post(`${BASE}/api/cart/reserve`, JSON.stringify({ store_id: data.store, product_id: PRODUCT, qty }), { headers, responseType: 'text', tags: { name: 'POST /api/cart/reserve' } });
   reserveLatency.add(r.timings.duration);
   serverErrors.add(r.status >= 500 || r.status === 0);
   if (r.status === 409) return reserveSoldOut.add(1);
@@ -83,19 +83,19 @@ export function flash(data) {
   reservedUnits.add(qty);
   const reservationId = r.json('reservation_id');
   const key = uuidv4();
-  const c = http.post(`${BASE}/api/checkout`, JSON.stringify({ reservation_id: reservationId }), { headers: { ...headers, 'idempotency-key': key }, tags: { name: 'POST /api/checkout' } });
+  const c = http.post(`${BASE}/api/checkout`, JSON.stringify({ reservation_id: reservationId }), { headers: { ...headers, 'idempotency-key': key }, responseType: 'text', tags: { name: 'POST /api/checkout' } });
   serverErrors.add(c.status >= 500 || c.status === 0);
   if (c.status === 200) checkoutOk.add(1);
   // a nervous user double-taps "Pay": same key must return the same order
   if (Math.random() < 0.1) {
-    const c2 = http.post(`${BASE}/api/checkout`, JSON.stringify({ reservation_id: reservationId }), { headers: { ...headers, 'idempotency-key': key }, tags: { name: 'POST /api/checkout (retry)' } });
+    const c2 = http.post(`${BASE}/api/checkout`, JSON.stringify({ reservation_id: reservationId }), { headers: { ...headers, 'idempotency-key': key }, responseType: 'text', tags: { name: 'POST /api/checkout (retry)' } });
     check(c2, { 'idempotent replay returns same order': (x) => x.status !== 200 || x.json('id') === c.json('id') });
   }
 }
 
 export function teardown(data) {
   sleep(Number(__ENV.SETTLE_SEC || 10)); // let delayed webhooks + saga timeouts settle
-  const s = http.get(`${BASE}/api/eval/stats?store_id=${data.store}&product_id=${PRODUCT}`).json();
+  const s = http.get(`${BASE}/api/eval/stats?store_id=${data.store}&product_id=${PRODUCT}`, { responseType: 'text' }).json();
   console.log(`AUDIT ${JSON.stringify(s)}`);
   oversell.add(Number(s.oversold ?? 999) + (s.invariant_ok === false ? 1000 : 0));
   confirmed.add(Number(s.sold ?? 0));

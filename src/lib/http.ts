@@ -112,7 +112,17 @@ const isOpsPath = (url: string) => url === '/health' || url === '/metrics' || ur
 
 // ---------------------------------------------------------------- internal client
 
-const agent = new Agent({ connections: 256, keepAliveTimeout: 30_000, pipelining: 1 });
+/**
+ * Connection pools per (target, lane). Lanes are a bulkhead: slow payment webhooks (which hold order locks while
+ * settling) get their own sockets, so they can never exhaust the connections that new checkouts need.
+ */
+const agents = new Map<string, Agent>();
+const agentFor = (target: string, lane: string) => {
+  const k = `${target}:${lane}`;
+  let a = agents.get(k);
+  if (!a) agents.set(k, (a = new Agent({ connections: lane === 'default' ? 512 : 128, keepAliveTimeout: 30_000, pipelining: 1 })));
+  return a;
+};
 
 /** Simple rolling circuit breaker per downstream. */
 class Breaker {
@@ -163,23 +173,32 @@ export class UpstreamError extends Error {
  * Service-to-service call: mints an internal JWT for the target audience, propagates the
  * correlation id, enforces a timeout and feeds a circuit breaker.
  */
+const upstreamHist = new Map<Metrics, ReturnType<Metrics['histogram']>>();
+export function trackUpstream(m: Metrics) {
+  upstreamHist.set(m, m.histogram('upstream_request_seconds', 'Service-to-service call latency (client side)', ['target', 'code_class'], [0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5]));
+}
+
 export async function callService<T = any>(
   caller: string,
   target: 'inventory' | 'checkout' | 'catalog' | 'payment-mock' | 'ops-copilot',
   method: 'GET' | 'POST' | 'PUT' | 'DELETE',
   path: string,
   body?: unknown,
-  o: { userId?: string; timeoutMs?: number; headers?: Record<string, string>; log?: Logger; rawBody?: string } = {},
+  o: { userId?: string; timeoutMs?: number; headers?: Record<string, string>; log?: Logger; rawBody?: string; lane?: string } = {},
 ): Promise<CallResult<T>> {
   const base = { inventory: config.urls.inventory, checkout: config.urls.checkout, catalog: config.urls.catalog, 'payment-mock': config.urls.payment, 'ops-copilot': config.urls.ops }[target];
   const b = breaker(target);
   if (!b.canPass()) throw new UpstreamError(target, 'circuit_open');
   const token = await issueServiceToken(caller, target, o.userId);
   const timeout = o.timeoutMs ?? config.gateway.upstreamTimeoutMs;
+  const t0 = process.hrtime.bigint();
+  const observe = (code: string) => {
+    for (const h of upstreamHist.values()) h.observe({ target, code_class: code }, Number(process.hrtime.bigint() - t0) / 1e9);
+  };
   try {
     const res = await undiciRequest(base + path, {
       method,
-      dispatcher: agent,
+      dispatcher: agentFor(target, o.lane ?? 'default'),
       headers: {
         'content-type': 'application/json',
         'x-internal-token': token,
@@ -197,10 +216,12 @@ export async function callService<T = any>(
     } catch {
       /* non-json */
     }
+    observe(`${Math.floor(res.statusCode / 100)}xx`);
     if (res.statusCode >= 500) b.failure(() => o.log?.error({ event: 'circuit_open', target }, `circuit opened for ${target}`));
     else b.success();
     return { status: res.statusCode, body: parsed, headers: res.headers };
   } catch (e: any) {
+    observe('error');
     b.failure(() => o.log?.error({ event: 'circuit_open', target }, `circuit opened for ${target}`));
     const reason = /timeout/i.test(e?.code ?? e?.message ?? '') ? 'timeout' : 'connect';
     throw new UpstreamError(target, reason, e?.message);

@@ -1,5 +1,5 @@
 import { readFileSync, existsSync } from 'node:fs';
-import { createService, callService, sendResult, UpstreamError, breaker } from '../../lib/http.js';
+import { createService, callService, sendResult, UpstreamError, breaker, trackUpstream } from '../../lib/http.js';
 import { getRedis } from '../../lib/redis.js';
 import { config } from '../../lib/config.js';
 import { issueUserToken, verifyUserToken, UserClaims } from '../../lib/auth.js';
@@ -25,6 +25,7 @@ export async function startGateway() {
   const { app, log, metrics } = kit;
   const redis = getRedis('gateway');
   const limiter = new Limiter(redis);
+  trackUpstream(metrics);
   const shed = metrics.counter('gateway_shed_total', 'Requests shed by the gateway', ['reason']);
   const inflightGauge = metrics.gauge('gateway_inflight', 'In-flight requests');
   const wrGauge = metrics.counter('waiting_room_total', 'Waiting room decisions', ['result']);
@@ -214,7 +215,7 @@ export async function startGateway() {
     await rateLimit(`ip:${req.ip}:webhook`, 2000, 4000, 'webhook_ip');
     const sig = req.headers['x-signature'] as string | undefined;
     if (!sig) throw new AppError(400, 'invalid_signature', 'missing X-Signature');
-    const r = await upstream(() => callService('gateway', 'checkout', 'POST', '/internal/payments/webhook', undefined, { rawBody: req.rawBody ?? '', headers: { 'x-signature': sig }, log, timeoutMs: 10_000 }), 'checkout');
+    const r = await upstream(() => callService('gateway', 'checkout', 'POST', '/internal/payments/webhook', undefined, { rawBody: req.rawBody ?? '', headers: { 'x-signature': sig }, log, timeoutMs: 10_000, lane: 'webhook' }), 'checkout');
     return sendResult(reply, r);
   });
 
