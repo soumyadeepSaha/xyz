@@ -1,0 +1,148 @@
+// Package logx provides structured JSON logging (log/slog) with correlation ids pulled from the context,
+// and ships warn/error (plus a sample of info) lines to the Redis stream `ops:logs` for the AI ops copilot.
+package logx
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"log/slog"
+	"math/rand/v2"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+
+	"github.com/soumyadeepSaha/xyz/internal/platform/reqctx"
+)
+
+const OpsLogStream = "ops:logs"
+
+type ctxHandler struct{ slog.Handler }
+
+func (h ctxHandler) Handle(ctx context.Context, r slog.Record) error {
+	if i := reqctx.From(ctx); i != nil {
+		r.AddAttrs(slog.String("correlation_id", i.CorrelationID))
+		if i.UserID != "" {
+			r.AddAttrs(slog.String("user_id", i.UserID))
+		}
+	}
+	return h.Handler.Handle(ctx, r)
+}
+func (h ctxHandler) WithAttrs(a []slog.Attr) slog.Handler { return ctxHandler{h.Handler.WithAttrs(a)} }
+func (h ctxHandler) WithGroup(n string) slog.Handler      { return ctxHandler{h.Handler.WithGroup(n)} }
+
+// shipper buffers selected log lines and XADDs them in batches (best effort, never blocks the caller).
+type shipper struct {
+	mu     sync.Mutex
+	buf    []string
+	rdb    *redis.Client
+	sample float64
+}
+
+var ship = &shipper{sample: 0.05}
+
+// EnableShipping turns on log shipping to Redis (called once at startup).
+func EnableShipping(rdb *redis.Client, sampleRate float64) {
+	ship.mu.Lock()
+	ship.rdb, ship.sample = rdb, sampleRate
+	ship.mu.Unlock()
+	go func() {
+		t := time.NewTicker(500 * time.Millisecond)
+		for range t.C {
+			ship.flush()
+		}
+	}()
+}
+
+func (s *shipper) offer(line []byte) {
+	if s.rdb == nil {
+		return
+	}
+	l := string(bytes.TrimSpace(line))
+	warn := strings.Contains(l, `"level":"WARN"`) || strings.Contains(l, `"level":"ERROR"`)
+	http5xx := strings.Contains(l, `"status":5`)
+	if !(warn || http5xx || strings.Contains(l, `"ship":true`) || rand.Float64() < s.sample) {
+		return
+	}
+	s.mu.Lock()
+	s.buf = append(s.buf, l)
+	full := len(s.buf) >= 500
+	s.mu.Unlock()
+	if full {
+		go s.flush()
+	}
+}
+
+func (s *shipper) flush() {
+	s.mu.Lock()
+	lines := s.buf
+	s.buf = nil
+	rdb := s.rdb
+	s.mu.Unlock()
+	if len(lines) == 0 || rdb == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	pipe := rdb.Pipeline()
+	for _, l := range lines {
+		pipe.XAdd(ctx, &redis.XAddArgs{Stream: OpsLogStream, MaxLen: 300_000, Approx: true, Values: map[string]any{"l": l}})
+	}
+	_, _ = pipe.Exec(ctx)
+}
+
+// Flush pushes any buffered lines (used on shutdown).
+func Flush() { ship.flush() }
+
+type teeWriter struct{}
+
+var (
+	outMu  sync.Mutex
+	output io.Writer = os.Stdout
+)
+
+// SetOutput redirects logs (the MCP server needs stdout for the protocol, so it logs to stderr).
+func SetOutput(w io.Writer) {
+	outMu.Lock()
+	output = w
+	outMu.Unlock()
+}
+
+func (teeWriter) Write(p []byte) (int, error) {
+	ship.offer(p)
+	outMu.Lock()
+	defer outMu.Unlock()
+	return output.Write(p)
+}
+
+var level = new(slog.LevelVar)
+
+// SetLevel sets the global minimum level ("debug", "info", "warn", "error").
+func SetLevel(s string) {
+	switch strings.ToLower(s) {
+	case "debug":
+		level.Set(slog.LevelDebug)
+	case "warn":
+		level.Set(slog.LevelWarn)
+	case "error":
+		level.Set(slog.LevelError)
+	default:
+		level.Set(slog.LevelInfo)
+	}
+}
+
+var base = slog.New(ctxHandler{slog.NewJSONHandler(teeWriter{}, &slog.HandlerOptions{Level: level})})
+
+// New returns a logger tagged with the service name.
+func New(service string) *slog.Logger { return base.With("service", service) }
+
+// Err is a helper attribute for errors.
+func Err(err error) slog.Attr {
+	if err == nil {
+		return slog.String("err", "")
+	}
+	return slog.String("err", err.Error())
+}
