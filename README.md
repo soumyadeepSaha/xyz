@@ -308,4 +308,4 @@ k6 run -e BASE_URL=… loadtest/flash-sale.js
 ## Configuration
 See `.env.example`. Notable: `EVAL_ENABLED` (test hooks), `PAYMENT_WEBHOOK_SECRET` (default `whsec_aiopen_r2_test`),
 `RESERVATION_TTL_SEC`, `PAYMENT_TIMEOUT_SEC`, `FLASH_ADMIT_PER_SEC`, `USER_RATE_PER_SEC`, `PER_SKU_CONCURRENCY`,
-`ANTHROPIC_API_KEY` (optional: Claude-written copilot answers), `OPS_TIMEZONE` (default Asia/Kolkata).
+`ANTHROPIC_API_KEY` (optional), `OPS_TIMEZONE` (default Asia/Kolkata).
