@@ -25,6 +25,23 @@ export async function startInventory() {
   const soldOutUntil = new Map<string, number>();
   const SOLD_OUT_CACHE_MS = Number(process.env.SOLD_OUT_CACHE_MS ?? 150);
 
+  // Fault injection (chaos drills / AI-ops demos): extra latency or errors on the saga endpoints.
+  const chaos = { latencyMs: 0, errorRate: 0, until: 0 };
+  const injectFault = async () => {
+    if (!chaos.until || Date.now() > chaos.until) return;
+    if (chaos.latencyMs) await new Promise((r) => setTimeout(r, chaos.latencyMs));
+    if (Math.random() < chaos.errorRate) throw new Error('injected fault: inventory dependency error');
+  };
+  app.post('/internal/admin/chaos', async (req) => {
+    if (process.env.CHAOS_ENABLED === 'false') throw notFound();
+    const b = (req.body ?? {}) as any;
+    chaos.latencyMs = Number(b.latency_ms ?? 0);
+    chaos.errorRate = Number(b.error_rate ?? 0);
+    chaos.until = Date.now() + Number(b.duration_sec ?? 60) * 1000;
+    log.warn({ event: 'chaos_injected', ...chaos, ship: true }, 'fault injection enabled on inventory saga endpoints');
+    return chaos;
+  });
+
   const userOf = (req: any): string => {
     const u = req.caller?.userId ?? req.body?.user_id;
     if (!u) throw badRequest('user context missing');
@@ -103,6 +120,7 @@ export async function startInventory() {
   };
 
   app.post('/internal/reservations/:id/hold', async (req) => {
+    await injectFault();
     const { id } = req.params as any;
     const b = req.body as any;
     if (!b?.order_id) throw badRequest('order_id required');
@@ -111,6 +129,7 @@ export async function startInventory() {
   });
 
   app.post('/internal/reservations/:id/confirm', async (req) => {
+    await injectFault();
     const { id } = req.params as any;
     const b = req.body as any;
     if (!b?.order_id) throw badRequest('order_id required');

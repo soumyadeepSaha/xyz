@@ -177,7 +177,9 @@ export async function logsInWindow(r: Redis, w: Window, max = 50_000): Promise<L
   const out: LogLine[] = [];
   for (const [, f] of rows) {
     try {
-      out.push(JSON.parse(f[1]));
+      const l = JSON.parse(f[1]);
+      l.ts = l.ts ?? l.time;
+      out.push(l);
     } catch {
       /* skip */
     }
@@ -187,13 +189,22 @@ export async function logsInWindow(r: Redis, w: Window, max = 50_000): Promise<L
 
 const normalize = (s: string) => s.replace(/[0-9a-f]{8}-[0-9a-f-]{27}/gi, '<uuid>').replace(/pay_\w+/g, '<pay>').replace(/\d+/g, '<n>').slice(0, 160);
 
+/** Operational change events ("what changed?"): config flips, fault injection, deploys, reseeds. */
+export const CHANGE_EVENTS = new Set(['chaos_injected', 'payment_knobs_changed', 'deploy', 'config_changed', 'relay_leader_acquired', 'read_model_rebuilt']);
+
+export function changeEvents(lines: LogLine[]) {
+  return lines.filter((l) => CHANGE_EVENTS.has(String(l.event))).map((l) => ({ ts: l.ts, service: l.service, event: String(l.event), msg: l.msg, detail: Object.fromEntries(Object.entries(l).filter(([k]) => !['ts', 'time', 'level', 'lvl', 'service', 'msg', 'event', 'ship', 'correlation_id'].includes(k))) }));
+}
+
 /** Groups warn/error logs into signatures: what failed, where, how often, first/last seen, sample correlation ids. */
 export function errorSignatures(lines: LogLine[]) {
   const groups = new Map<string, { service: string; signature: string; level: string; count: number; first: string; last: string; samples: string[]; minuteCounts: Record<string, number> }>();
   for (const l of lines) {
     const isHttpErr = l.kind === 'http' && (Number(l.status) >= 500 || Number(l.status) === 429);
     if (l.level < 40 && !isHttpErr) continue;
-    const what = l.kind === 'http' ? `HTTP ${l.status} ${l.method} ${l.route}` : `${l.event ?? 'log'}: ${normalize(String(l.err ?? l.reason ?? l.msg ?? ''))}${l.target ? ` (target=${l.target})` : ''}`;
+    if (l.service === 'ops-copilot' || CHANGE_EVENTS.has(String(l.event))) continue; // ignore self-noise; changes are reported separately
+    const errText = typeof l.err === 'object' && l.err ? String((l.err as any).message ?? '') : String(l.err ?? l.reason ?? l.msg ?? '');
+    const what = l.kind === 'http' ? `HTTP ${l.status} ${l.method} ${l.route}` : `${l.event ?? 'log'}: ${normalize(errText)}${l.target ? ` (target=${l.target}${l.op ? ` op=${l.op}` : ''}${l.reason && l.err ? ` ${l.reason}` : ''})` : ''}`;
     const k = `${l.service}|${what}`;
     let g = groups.get(k);
     if (!g) groups.set(k, (g = { service: l.service, signature: what, level: l.lvl ?? String(l.level), count: 0, first: l.ts, last: l.ts, samples: [], minuteCounts: {} }));

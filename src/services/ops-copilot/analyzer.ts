@@ -1,7 +1,7 @@
 import pg from 'pg';
 import type { Redis } from 'ioredis';
 import { config } from '../../lib/config.js';
-import { compare, errorSignatures, logsInWindow, metricSeries, pipelineStatus, Window } from './telemetry.js';
+import { compare, errorSignatures, changeEvents, logsInWindow, metricSeries, pipelineStatus, Window } from './telemetry.js';
 
 /* ------------------------------------------------------------------ time parsing */
 
@@ -66,6 +66,7 @@ export interface Diagnosis {
   metric_anomalies: { service: string; metric: string; labels: string; avg: number; peak: number; baseline: number }[];
   pipeline: Awaited<ReturnType<typeof pipelineStatus>>;
   sample_traces: string[];
+  changes: ReturnType<typeof changeEvents>;
   mode: 'rules' | 'llm';
 }
 
@@ -80,6 +81,7 @@ export async function diagnose(pool: pg.Pool, r: Redis, question: string, now = 
   const { window, baseline, label } = parseWindow(question, now);
   const [lines, cmp, pipeline] = await Promise.all([logsInWindow(r, window), compare(pool, window, baseline), pipelineStatus(r)]);
   const sigs = errorSignatures(lines);
+  const changes = changeEvents(lines);
   const anomalies = cmp
     .filter((c) => c.peak > 0 && (c.metric.includes('err') || c.metric.includes('shed') || c.metric.includes('p95') || c.metric.includes('route_error') || c.metric.includes('backlog') || c.metric.includes('_total') || c.metric === 'up' || c.metric === 'req_rate'))
     .map((c) => ({ ...c, ratio: c.baseline > 0 ? c.avg / c.baseline : c.avg > 0 ? Infinity : 1 }))
@@ -100,21 +102,23 @@ export async function diagnose(pool: pg.Pool, r: Redis, question: string, now = 
   if (sum(payFail) > 0 || knob.some((k: any) => k.knobs?.outage) || pay5xx.some((p) => p.avg > 0.1)) {
     const ev = [`${sum(payFail)} payment-provider failures logged in window (${payFail.slice(0, 3).map((s) => `${s.service}: ${s.signature} x${s.count}`).join('; ') || 'none logged'})`];
     if (pay5xx[0]) ev.push(`payment provider 5xx rate ${fmt(pay5xx[0].avg)}/s (baseline ${fmt(pay5xx[0].baseline)}/s)`);
-    for (const k of knob) ev.push(`provider config changed at ${k.ts}: ${JSON.stringify((k as any).knobs)}`);
+    ev.unshift(...knob.map((k) => `CHANGE at ${k.ts}: provider config ${JSON.stringify((k as any).knobs)}`));
     const exp = metric('checkout', 'checkout_orders_total', 'status=EXPIRED');
     if (exp[0]) ev.push(`orders expiring at ${fmt(exp[0].avg)}/s (saga timeout compensation releasing stock)`);
     findings.push({ cause: 'Payment provider outage/degradation: payment creation or webhooks failing, so checkouts stall in PENDING_PAYMENT and the saga times out and compensates', confidence: knob.some((k: any) => k.knobs?.outage) ? 0.95 : 0.8, evidence: ev, remediation: ['Fail over / page the payment provider; keep the circuit breaker open to shed fast', 'Saga recovery worker will retry payment creation and release holds on timeout — no stock is lost', 'After recovery, check REFUNDED/EXPIRED counts and replay any DLQ entries'] });
   }
 
   // 2. Inventory slow/unavailable (checkout depends on hold/confirm)
-  const invUp = has((s) => /target=inventory|inventory_(hold|confirm|release)_(unavailable|failed)|inventory_unavailable/.test(s.signature));
+  const invUp = has((s) => /target=inventory/.test(s.signature) || (/inventory_(hold|confirm|release)_(unavailable|failed)|inventory_unavailable/.test(s.signature) && !/^HTTP/.test(s.signature)));
+  const invChange = changes.filter((c) => c.service === 'inventory');
   const invP95 = metric('inventory', 'p95_ms');
   const backpressure = has((s) => /backpressure/.test(s.signature));
   if (sum(invUp) > 0 || invP95.some((p) => p.avg > 3 * Math.max(5, p.baseline) && p.avg > 50)) {
-    const ev = [`${sum(invUp)} checkout/gateway -> inventory failures (${invUp.slice(0, 3).map((s) => `${s.signature} x${s.count}`).join('; ') || 'n/a'})`];
+    const ev = [`${sum(invUp)} logged checkout/gateway -> inventory failures: ${invUp.slice(0, 3).map((s) => `${s.service} "${s.signature}" x${s.count}`).join('; ') || 'n/a'}`];
+    ev.unshift(...invChange.map((c) => `CHANGE at ${c.ts}: ${c.msg} ${JSON.stringify(c.detail)} — errors start right after this`));
     if (invP95[0]) ev.push(`inventory p95 ${fmt(invP95[0].avg)} ms vs baseline ${fmt(invP95[0].baseline)} ms (peak ${fmt(invP95[0].peak)} ms)`);
     if (sum(backpressure)) ev.push(`${sum(backpressure)} requests shed by per-SKU bulkhead (backpressure)`);
-    findings.push({ cause: 'Inventory service slow or unavailable: checkout cannot hold/confirm reservations, the inventory circuit opens and requests are shed', confidence: 0.75, evidence: ev, remediation: ['Check inventory DB (row-lock contention on the hot SKU, pool saturation, slow queries)', 'Scale inventory replicas / raise PER_SKU_CONCURRENCY only if DB has headroom', 'Catalog keeps serving from its read model — no customer-facing browse outage'] });
+    findings.push({ cause: 'Inventory service slow or unavailable: checkout times out holding/confirming reservations (2 s budget) and returns 503s; the gateway/circuit breaker sheds the rest', confidence: invChange.length ? 0.95 : sum(invUp) > 0 ? 0.85 : 0.65, evidence: ev, remediation: ['Check inventory DB (row-lock contention on the hot SKU, pool saturation, slow queries)', 'Scale inventory replicas / raise PER_SKU_CONCURRENCY only if DB has headroom', 'Catalog keeps serving from its read model — no customer-facing browse outage'] });
   }
 
   // 3. DB pool / statement timeouts
@@ -154,9 +158,11 @@ export async function diagnose(pool: pg.Pool, r: Redis, question: string, now = 
   const lines2: string[] = [];
   lines2.push(`**Window:** ${label} (${window.from.toISOString()} → ${window.to.toISOString()}), compared with the 10 min before.`);
   if (errs.length) lines2.push(`**${focusService} error rate:** ${errs.map((e) => `${e.labels || e.metric} avg ${fmt(e.avg)}/s, peak ${fmt(e.peak)}/s (baseline ${fmt(e.baseline)}/s)`).join('; ')}`);
+  if (focusService === 'checkout' && errs.length && errs.every((e) => e.avg < 0.05) && top) lines2.push('_Note: checkout HTTP 5xx did not rise — checkout degraded gracefully (orders accepted, payment deferred); the failures are in payment completion._');
   if (firstErr) lines2.push(`**First error:** ${firstErr}${peakMinute ? `; **peak minute:** ${peakMinute[0]}Z (${peakMinute[1]} error lines)` : ''}`);
   lines2.push(`**Most likely cause:** ${headline}${top ? ` (confidence ${(top.confidence * 100).toFixed(0)}%)` : ''}`);
   if (top) lines2.push('**Evidence:**\n' + top.evidence.map((e) => `- ${e}`).join('\n'));
+  if (changes.length) lines2.push('**What changed in the window:**\n' + changes.slice(0, 5).map((c) => `- ${c.ts} ${c.service}: ${c.msg}`).join('\n'));
   if (findings.length > 1) lines2.push('**Contributing factors:**\n' + findings.slice(1).map((f) => `- ${f.cause}`).join('\n'));
   if (relevantSigs.length) lines2.push('**Top error signatures:**\n' + relevantSigs.slice(0, 5).map((s) => `- ${s.service}: ${s.signature} ×${s.count} (${s.first.slice(11, 19)}–${s.last.slice(11, 19)})`).join('\n'));
   if (top) lines2.push('**Suggested actions:**\n' + top.remediation.map((x) => `- ${x}`).join('\n'));
@@ -173,6 +179,7 @@ export async function diagnose(pool: pg.Pool, r: Redis, question: string, now = 
     metric_anomalies: anomalies.map(({ ratio: _r, ...a }) => a),
     pipeline,
     sample_traces: samples,
+    changes,
     mode: 'rules',
   };
 }

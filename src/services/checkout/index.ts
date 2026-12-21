@@ -87,7 +87,7 @@ export async function startCheckout() {
         // Transient failures release the key so the client can safely retry with the same key.
         await pool.query(`DELETE FROM checkout.idempotency_keys WHERE user_id = $1 AND key = $2 AND status_code IS NULL`, [userId, key]);
       }
-      if (st >= 500) log.error({ event: 'checkout_failed', reservation_id: reservationId, err: e.message, code: e.code }, 'checkout failed');
+      if (st >= 500) log.error({ event: 'checkout_failed', reservation_id: reservationId, err: `${e.code ?? 'error'}: ${e.message}` }, 'checkout failed');
       throw e;
     }
   });

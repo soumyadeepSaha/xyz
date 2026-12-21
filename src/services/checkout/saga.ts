@@ -134,7 +134,10 @@ export class CheckoutSaga {
       if (r.status >= 400) throw new AppError(r.status >= 500 ? 503 : r.status, r.body?.error ?? 'inventory_error', r.body?.message);
       held = r.body;
     } catch (e) {
-      if (e instanceof UpstreamError) throw unavailable('inventory_unavailable', 1);
+      if (e instanceof UpstreamError) {
+        this.log.warn({ event: 'upstream_failure', target: 'inventory', op: 'hold', reason: e.reason, reservation_id: reservationId }, `inventory hold ${e.reason}`);
+        throw unavailable('inventory_unavailable', 1);
+      }
       throw e;
     }
 
@@ -254,7 +257,10 @@ export class CheckoutSaga {
       if (r.status === 409 || r.status === 404) return r.body?.error ?? `http_${r.status}`;
       throw unavailable(`inventory_${op}_failed`, 1);
     } catch (e) {
-      if (e instanceof UpstreamError) throw unavailable(`inventory_${op}_unavailable`, 1);
+      if (e instanceof UpstreamError) {
+        this.log.warn({ event: 'upstream_failure', target: 'inventory', op, reason: e.reason, order_id: o.id }, `inventory ${op} ${e.reason}`);
+        throw unavailable(`inventory_${op}_unavailable`, 1);
+      }
       throw e;
     }
   }
