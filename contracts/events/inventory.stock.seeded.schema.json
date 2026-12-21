@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "inventory.stock.seeded",
+  "description": "Stock (re)set for a SKU; carries catalog metadata.",
+  "allOf": [
+    {
+      "$ref": "envelope.schema.json"
+    }
+  ],
+  "properties": {
+    "type": {
+      "const": "inventory.stock.seeded"
+    },
+    "payload": {
+      "type": "object",
+      "required": [
+        "store_id",
+        "product_id",
+        "total",
+        "available",
+        "reserved",
+        "sold",
+        "version",
+        "name",
+        "price_paise"
+      ],
+      "properties": {
+        "store_id": {
+          "type": "string"
+        },
+        "product_id": {
+          "type": "string"
+        },
+        "total": {
+          "type": "integer"
+        },
+        "available": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reserved": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sold": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "version": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "price_paise": {
+          "type": "integer"
+        },
+        "is_flash": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

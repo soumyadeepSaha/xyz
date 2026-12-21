@@ -35,6 +35,8 @@
   "devDependencies": {
     "@types/node": "^26.6.12",
     "@types/pg": "^8.23.1",
+    "ajv": "^8.20.0",
+    "ajv-formats": "^3.0.1",
     "pino-pretty": "^13.2.0",
     "tsx": "^4.23.16",
     "typescript": "^7.1.2",

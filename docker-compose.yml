@@ -1,0 +1,77 @@
+# Full topology: every service in its own container, 2x inventory and 2x catalog replicas,
+# Postgres, Redis (broker + cache + limits), Prometheus and Grafana.
+#   docker compose up --build        -> API http://localhost:8080  docs /docs
+#                                       ops dashboard http://localhost:8085/dashboard  Grafana http://localhost:3000
+x-app: &app
+  build: .
+  restart: unless-stopped
+  depends_on:
+    postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+  environment: &env
+    DATABASE_URL: postgres://postgres:postgres@postgres:5432/blinkut
+    REDIS_URL: redis://redis:6379
+    JWT_SECRET: ${JWT_SECRET:-dev-user-jwt-secret-change-me}
+    INTERNAL_JWT_SECRET: ${INTERNAL_JWT_SECRET:-dev-internal-secret-change-me}
+    PAYMENT_WEBHOOK_SECRET: whsec_aiopen_r2_test
+    EVAL_ENABLED: ${EVAL_ENABLED:-true}
+    INVENTORY_URL: http://inventory:8082
+    CHECKOUT_URL: http://checkout:8083
+    CATALOG_URL: http://catalog:8081
+    PAYMENT_URL: http://payment-mock:8084
+    OPS_URL: http://ops-copilot:8085
+    NOTIFICATION_URL: http://notification:8086
+    PUBLIC_WEBHOOK_URL: http://gateway:8080/api/payments/webhook
+    ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    OPS_TIMEZONE: ${OPS_TIMEZONE:-Asia/Kolkata}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: blinkut }
+    command: ["postgres", "-c", "max_connections=400", "-c", "shared_buffers=256MB", "-c", "synchronous_commit=on"]
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres"], interval: 2s, retries: 30 }
+    ports: ["5432:5432"]
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 2s, retries: 30 }
+    ports: ["6379:6379"]
+
+  gateway:
+    <<: *app
+    environment: { <<: *env, SERVICE: gateway }
+    ports: ["8080:8080"]
+  inventory:
+    <<: *app
+    environment: { <<: *env, SERVICE: inventory }
+    deploy: { replicas: 2 }
+  checkout:
+    <<: *app
+    environment: { <<: *env, SERVICE: checkout }
+  catalog:
+    <<: *app
+    environment: { <<: *env, SERVICE: catalog }
+    deploy: { replicas: 2 }
+  payment-mock:
+    <<: *app
+    environment: { <<: *env, SERVICE: payment-mock }
+  notification:
+    <<: *app
+    environment: { <<: *env, SERVICE: notification }
+  ops-copilot:
+    <<: *app
+    environment: { <<: *env, SERVICE: ops-copilot }
+    ports: ["8085:8085"]
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    volumes: ["./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["9090:9090"]
+  grafana:
+    image: grafana/grafana:11.1.0
+    environment: { GF_AUTH_ANONYMOUS_ENABLED: "true", GF_AUTH_ANONYMOUS_ORG_ROLE: Admin }
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]

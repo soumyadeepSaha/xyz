@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: {{ .Release.Name }}-config }
+data:
+  DATABASE_URL: {{ .Values.databaseUrl | quote }}
+  REDIS_URL: {{ .Values.redisUrl | quote }}
+  EVAL_ENABLED: {{ .Values.evalEnabled | quote }}
+  OPS_TIMEZONE: {{ .Values.opsTimezone | quote }}
+  INVENTORY_URL: "http://{{ .Release.Name }}-inventory:8082"
+  CHECKOUT_URL: "http://{{ .Release.Name }}-checkout:8083"
+  CATALOG_URL: "http://{{ .Release.Name }}-catalog:8081"
+  PAYMENT_URL: "http://{{ .Release.Name }}-payment-mock:8084"
+  OPS_URL: "http://{{ .Release.Name }}-ops-copilot:8085"
+  NOTIFICATION_URL: "http://{{ .Release.Name }}-notification:8086"
+  PUBLIC_WEBHOOK_URL: "http://{{ .Release.Name }}-gateway:8080/api/payments/webhook"
+---
+apiVersion: v1
+kind: Secret
+metadata: { name: {{ .Release.Name }}-secrets }
+type: Opaque
+stringData:
+  JWT_SECRET: {{ .Values.secrets.jwtSecret | quote }}
+  INTERNAL_JWT_SECRET: {{ .Values.secrets.internalJwtSecret | quote }}
+  PAYMENT_WEBHOOK_SECRET: {{ .Values.secrets.paymentWebhookSecret | quote }}
+  ANTHROPIC_API_KEY: {{ .Values.secrets.anthropicApiKey | quote }}

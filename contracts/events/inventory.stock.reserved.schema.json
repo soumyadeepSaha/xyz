@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "inventory.stock.reserved",
+  "description": "Units moved available -> reserved for a reservation (TTL).",
+  "allOf": [
+    {
+      "$ref": "envelope.schema.json"
+    }
+  ],
+  "properties": {
+    "type": {
+      "const": "inventory.stock.reserved"
+    },
+    "payload": {
+      "type": "object",
+      "required": [
+        "store_id",
+        "product_id",
+        "total",
+        "available",
+        "reserved",
+        "sold",
+        "version",
+        "reservation_id",
+        "qty"
+      ],
+      "properties": {
+        "store_id": {
+          "type": "string"
+        },
+        "product_id": {
+          "type": "string"
+        },
+        "total": {
+          "type": "integer"
+        },
+        "available": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reserved": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sold": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "version": {
+          "type": "integer"
+        },
+        "reservation_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "qty": {
+          "type": "integer"
+        },
+        "user_id": {
+          "type": "string"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    }
+  }
+}

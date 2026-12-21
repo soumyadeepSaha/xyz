@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://blinkut/events/envelope.json",
+  "title": "EventEnvelope",
+  "description": "Every event on the bus. Written to the producer's transactional outbox in the same DB transaction as the state change, relayed to Redis Streams partition hash(partition_key) % 16.",
+  "type": "object",
+  "required": [
+    "event_id",
+    "type",
+    "schema_version",
+    "occurred_at",
+    "producer",
+    "aggregate_type",
+    "aggregate_id",
+    "partition_key",
+    "sequence",
+    "payload"
+  ],
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Globally unique; consumers dedupe on it"
+    },
+    "type": {
+      "type": "string"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "producer": {
+      "enum": [
+        "inventory",
+        "checkout"
+      ]
+    },
+    "aggregate_type": {
+      "enum": [
+        "stock",
+        "order"
+      ]
+    },
+    "aggregate_id": {
+      "type": "string"
+    },
+    "partition_key": {
+      "type": "string",
+      "description": "store_id:product_id for stock events (per-product ordering), order_id for order events"
+    },
+    "sequence": {
+      "type": "integer",
+      "description": "Aggregate version after this change (monotonic per aggregate). Consumers ignore sequence <= last applied."
+    },
+    "correlation_id": {
+      "type": "string",
+      "description": "Request correlation id that caused the change (trace stitching)"
+    },
+    "payload": {
+      "type": "object"
+    }
+  }
+}

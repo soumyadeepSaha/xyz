@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "inventory.stock.expired",
+  "description": "Reservation TTL elapsed (sweeper): reserved -> available.",
+  "allOf": [
+    {
+      "$ref": "envelope.schema.json"
+    }
+  ],
+  "properties": {
+    "type": {
+      "const": "inventory.stock.expired"
+    },
+    "payload": {
+      "type": "object",
+      "required": [
+        "store_id",
+        "product_id",
+        "total",
+        "available",
+        "reserved",
+        "sold",
+        "version",
+        "reservation_id",
+        "qty"
+      ],
+      "properties": {
+        "store_id": {
+          "type": "string"
+        },
+        "product_id": {
+          "type": "string"
+        },
+        "total": {
+          "type": "integer"
+        },
+        "available": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reserved": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sold": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "version": {
+          "type": "integer"
+        },
+        "reservation_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "qty": {
+          "type": "integer"
+        },
+        "reason": {
+          "const": "ttl_expired"
+        },
+        "order_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

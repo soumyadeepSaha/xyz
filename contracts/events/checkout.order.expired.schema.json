@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "checkout.order.expired",
+  "description": "No payment by deadline; payment cancelled, reservation released (compensation).",
+  "allOf": [
+    {
+      "$ref": "envelope.schema.json"
+    }
+  ],
+  "properties": {
+    "type": {
+      "const": "checkout.order.expired"
+    },
+    "payload": {
+      "type": "object",
+      "required": [
+        "order_id",
+        "user_id",
+        "reservation_id",
+        "status",
+        "amount_paise"
+      ],
+      "properties": {
+        "order_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "user_id": {
+          "type": "string"
+        },
+        "reservation_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "store_id": {
+          "type": "string"
+        },
+        "product_id": {
+          "type": "string"
+        },
+        "qty": {
+          "type": "integer"
+        },
+        "amount_paise": {
+          "type": "integer"
+        },
+        "status": {
+          "enum": [
+            "PENDING_PAYMENT",
+            "CONFIRMED",
+            "FAILED",
+            "EXPIRED",
+            "REFUNDED"
+          ]
+        },
+        "failure_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "payment_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

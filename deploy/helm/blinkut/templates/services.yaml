@@ -1,0 +1,59 @@
+{{- range $name, $svc := .Values.services }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $.Release.Name }}-{{ $name }}
+  labels: { app.kubernetes.io/name: {{ $name }}, app.kubernetes.io/part-of: blinkut }
+spec:
+  replicas: {{ $svc.replicas }}
+  selector: { matchLabels: { app.kubernetes.io/name: {{ $name }} } }
+  strategy: { type: RollingUpdate, rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: {{ $name }}, app.kubernetes.io/part-of: blinkut }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "{{ $svc.port }}", prometheus.io/path: /metrics }
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: {{ $name }}
+          image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag }}"
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          env:
+            - { name: SERVICE, value: {{ $name | quote }} }
+          envFrom:
+            - configMapRef: { name: {{ $.Release.Name }}-config }
+            - secretRef: { name: {{ $.Release.Name }}-secrets }
+          ports: [{ containerPort: {{ $svc.port }} }]
+          readinessProbe: { httpGet: { path: /health, port: {{ $svc.port }} }, periodSeconds: 3 }
+          livenessProbe: { httpGet: { path: /health, port: {{ $svc.port }} }, periodSeconds: 10, failureThreshold: 6 }
+          resources:
+            requests: { cpu: {{ $svc.resources.cpu }}, memory: {{ $svc.resources.memory }} }
+            limits: { memory: {{ $svc.resources.memory }} }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: {{ $.Release.Name }}-{{ $name }} }
+spec:
+  type: {{ if $svc.public }}LoadBalancer{{ else }}ClusterIP{{ end }}
+  selector: { app.kubernetes.io/name: {{ $name }} }
+  ports: [{ port: {{ $svc.port }}, targetPort: {{ $svc.port }} }]
+{{- if $svc.hpa }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: { name: {{ $.Release.Name }}-{{ $name }} }
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: {{ $.Release.Name }}-{{ $name }} }
+  minReplicas: {{ $svc.hpa.min }}
+  maxReplicas: {{ $svc.hpa.max }}
+  metrics: [{ type: Resource, resource: { name: cpu, target: { type: Utilization, averageUtilization: {{ $svc.hpa.cpu }} } } }]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: {{ $.Release.Name }}-{{ $name }} }
+spec:
+  minAvailable: 1
+  selector: { matchLabels: { app.kubernetes.io/name: {{ $name }} } }
+{{- end }}
+{{- end }}

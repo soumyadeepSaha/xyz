@@ -1,0 +1,4 @@
+node_modules
+dist
+loadtest/results
+.git

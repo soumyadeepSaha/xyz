@@ -1,0 +1,11 @@
+global: { scrape_interval: 5s }
+scrape_configs:
+  - job_name: blinkut
+    dns_sd_configs:   # resolves every replica (inventory/catalog run 2x)
+      - { names: [gateway], type: A, port: 8080 }
+      - { names: [catalog], type: A, port: 8081 }
+      - { names: [inventory], type: A, port: 8082 }
+      - { names: [checkout], type: A, port: 8083 }
+      - { names: [payment-mock], type: A, port: 8084 }
+      - { names: [ops-copilot], type: A, port: 8085 }
+      - { names: [notification], type: A, port: 8086 }

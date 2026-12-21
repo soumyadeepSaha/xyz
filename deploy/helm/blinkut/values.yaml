@@ -1,0 +1,28 @@
+image:
+  repository: ghcr.io/soumyadeepsaha/blinkut
+  tag: latest
+  pullPolicy: IfNotPresent
+
+# External dependencies (use managed Postgres / Redis in production)
+databaseUrl: postgres://postgres:postgres@blinkut-postgres:5432/blinkut
+redisUrl: redis://blinkut-redis:6379
+evalEnabled: true
+opsTimezone: Asia/Kolkata
+secrets:
+  jwtSecret: change-me
+  internalJwtSecret: change-me-too
+  paymentWebhookSecret: whsec_aiopen_r2_test
+  anthropicApiKey: ""
+
+services:
+  gateway:      { port: 8080, replicas: 3, public: true,  hpa: { min: 3, max: 30, cpu: 60 }, resources: { cpu: 500m, memory: 256Mi } }
+  inventory:    { port: 8082, replicas: 3, hpa: { min: 3, max: 12, cpu: 60 }, resources: { cpu: 500m, memory: 256Mi } }
+  checkout:     { port: 8083, replicas: 2, hpa: { min: 2, max: 10, cpu: 60 }, resources: { cpu: 500m, memory: 256Mi } }
+  catalog:      { port: 8081, replicas: 2, hpa: { min: 2, max: 10, cpu: 60 }, resources: { cpu: 250m, memory: 256Mi } }
+  payment-mock: { port: 8084, replicas: 1, resources: { cpu: 250m, memory: 128Mi } }
+  notification: { port: 8086, replicas: 2, resources: { cpu: 100m, memory: 128Mi } }
+  ops-copilot:  { port: 8085, replicas: 1, public: true, resources: { cpu: 250m, memory: 256Mi } }
+
+ingress:
+  enabled: false
+  host: blinkut.example.com

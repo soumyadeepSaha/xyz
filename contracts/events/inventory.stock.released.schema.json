@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "inventory.stock.released",
+  "description": "Reservation cancelled (payment failed / timeout / refund): reserved -> available.",
+  "allOf": [
+    {
+      "$ref": "envelope.schema.json"
+    }
+  ],
+  "properties": {
+    "type": {
+      "const": "inventory.stock.released"
+    },
+    "payload": {
+      "type": "object",
+      "required": [
+        "store_id",
+        "product_id",
+        "total",
+        "available",
+        "reserved",
+        "sold",
+        "version",
+        "reservation_id",
+        "qty",
+        "reason"
+      ],
+      "properties": {
+        "store_id": {
+          "type": "string"
+        },
+        "product_id": {
+          "type": "string"
+        },
+        "total": {
+          "type": "integer"
+        },
+        "available": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reserved": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sold": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "version": {
+          "type": "integer"
+        },
+        "reservation_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "qty": {
+          "type": "integer"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "order_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

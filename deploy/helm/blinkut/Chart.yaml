@@ -1,0 +1,6 @@
+apiVersion: v2
+name: blinkut
+description: Blinkut flash-sale platform (gateway, inventory, checkout, catalog, payment-mock, notification, ops-copilot)
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
