@@ -62,6 +62,7 @@ func Incident(ctx context.Context, cfg config.Config, args []string) error {
 	}
 	say("seeded %s with %d users; driving traffic", storeID, len(tokens))
 	tctx, stop := context.WithCancel(ctx)
+	defer stop()
 	var mu sync.Mutex
 	counts := map[string]int{}
 	var wg sync.WaitGroup
