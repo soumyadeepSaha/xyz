@@ -8,7 +8,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && cp src/db/schema.sql dist/db/schema.sql",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "migrate": "tsx src/scripts/migrate.ts",
     "start": "node dist/main.js",
@@ -16,9 +16,10 @@
     "test": "vitest run",
     "replay": "tsx src/scripts/replay.ts",
     "dlq": "tsx src/scripts/dlq.ts",
-    "load": "tsx loadtest/node-runner.ts",
+    "load": "k6 run loadtest/flash-sale.js",
     "chaos": "tsx src/scripts/chaos.ts",
-    "mcp": "tsx src/services/ops-copilot/mcp.ts"
+    "mcp": "tsx src/services/ops-copilot/mcp.ts",
+    "incident": "tsx src/scripts/incident.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",

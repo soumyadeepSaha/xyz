@@ -63,7 +63,8 @@ describe('inventory: zero oversell under concurrency', () => {
   it('idempotent reserve: same (user, key) returns the same reservation and decrements once', async () => {
     const product = 'hot-4';
     await repo.seed(pool, { storeId: store, productId: product, stock: 10, pricePaise: 100, name: 'Hot4', isFlash: true });
-    const rs = await Promise.all(Array.from({ length: 5 }, () => repo.reserve(pool, { storeId: store, productId: product, qty: 1, userId: 'same', ttlSec: 60, idemKey: 'k1' }).catch((e) => e)));
+    const key = `k-${randomUUID()}`;
+    const rs = await Promise.all(Array.from({ length: 5 }, () => repo.reserve(pool, { storeId: store, productId: product, qty: 1, userId: 'same', ttlSec: 60, idemKey: key }).catch((e) => e)));
     const ids = new Set(rs.filter((r: any) => r.kind === 'ok').map((r: any) => r.reservation.id));
     expect(ids.size).toBe(1);
     const a = await repo.audit(pool, store, product);
