@@ -1,4 +1,6 @@
-# Blinkut Flash Sale — zero-oversell inventory for a festival spike
+# Dhamaka — zero-oversell flash-sale engine
+
+> *Zero oversell. Zero meltdown. Every unit sold exactly once.* Built for Blinkut's festival flash sale (binary: `blinkut`).
 
 8 PM, festival night: 50,000 units of 20 hot products across 500 dark stores. This repo rebuilds the core so it
 **never oversells**, **sheds load instead of falling over**, and keeps **app stock within ~1 s of the shelf**.
