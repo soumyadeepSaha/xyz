@@ -52,7 +52,8 @@ func Prepare(ctx context.Context) error {
 		var exists bool
 		_ = conn.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)", name).Scan(&exists)
 		if !exists {
-			if _, err := conn.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()); err != nil && !strings.Contains(err.Error(), "already exists") {
+			// Test packages run in parallel: losing the CREATE race (42P04 or a 23505 on pg_database) is fine.
+			if _, err := conn.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()); err != nil && !strings.Contains(err.Error(), "already exists") && !store.IsUniqueViolation(err) {
 				onceErr = err
 			}
 		}
