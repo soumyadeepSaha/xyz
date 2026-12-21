@@ -1,0 +1,45 @@
+name: loadtest
+# Reproducible load test on a GitHub-hosted runner: services as separate processes, Postgres + Redis in Docker.
+on:
+  workflow_dispatch:
+    inputs:
+      peak_rps: { description: "reserve arrival rate at peak", default: "1500" }
+  push:
+    branches: [go-rewrite]
+    paths: [".github/workflows/loadtest.yml", "loadtest/**"]
+jobs:
+  k6:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/blinkut?sslmode=disable
+      REDIS_URL: redis://localhost:6379/0
+      EVAL_ENABLED: "true"
+      LOG_LEVEL: warn
+      LOG_HTTP_SAMPLE: "0.01"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - name: infra
+        run: |
+          docker run -d --name pg -p 5432:5432 -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=blinkut postgres:16 -c max_connections=400 -c shared_buffers=512MB
+          docker run -d --name redis -p 6379:6379 redis:7
+          for i in $(seq 1 30); do docker exec pg pg_isready -U postgres && break; sleep 1; done
+      - name: build + run services (one process each)
+        run: |
+          go build -o bin/blinkut ./cmd/blinkut
+          ./bin/blinkut migrate
+          for s in payment-mock inventory catalog checkout notification ops-copilot gateway; do SERVICE=$s nohup ./bin/blinkut > /tmp/$s.log 2>&1 & done
+          for i in $(seq 1 30); do curl -sf localhost:8080/health && break; sleep 1; done
+          curl -sSL https://github.com/grafana/k6/releases/download/v0.54.0/k6-v0.54.0-linux-amd64.tar.gz | tar xz
+          nproc; free -g
+      - name: "Run A — 8 PM spike: one product, one store, sell-out"
+        run: ./k6-v0.54.0-linux-amd64/k6 run -q --no-usage-report -e PEAK_RPS=${{ inputs.peak_rps || '1500' }} -e BROWSE_RPS=300 -e DURATION=60s -e STOCK=2000 -e USERS=1000 loadtest/flash-sale.js | tee run-a.txt
+      - name: "Run B — sustained full saga (reserve -> checkout -> webhook -> confirm)"
+        run: ./k6-v0.54.0-linux-amd64/k6 run -q --no-usage-report -e PEAK_RPS=300 -e BROWSE_RPS=100 -e DURATION=60s -e STOCK=100000 -e USERS=1000 -e SETTLE_SEC=20 loadtest/flash-sale.js | tee run-b.txt
+      - name: order outcomes after settle
+        if: always()
+        run: docker exec pg psql -U postgres -d blinkut -c "select status, count(*) from checkout.orders group by 1"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: loadtest-results, path: "run-*.txt\nloadtest/results/*.json\n/tmp/*.log" }
