@@ -14,7 +14,8 @@ a checkout that degrades instead of falling over, and a catalog that reflects sh
 | Saga | Orchestrated by checkout, persisted state machine, compensation = release reservation / refund payment, timeouts via a recovery worker. |
 | Idempotency | `Idempotency-Key` table (per user) on checkout, unique `reservation_id` per order, deduped webhook ids, idempotent inventory transitions, idempotent consumers (`processed_events` + version guards). |
 | Spike protection | Gateway: JWT auth, Redis token-bucket rate limit, waiting room for flash SKUs, sold-out fast path, in-flight load shedding (429 + Retry-After), circuit breaker. Inventory: per-SKU bulkhead. Catalog: Redis cache + in-process micro-cache + single-flight + stale-if-error, never calls inventory synchronously. |
-| Observability | pino JSON logs with `correlation_id` (propagated over HTTP and inside events), Prometheus RED metrics, Grafana dashboard + built-in live dashboard, AI ops copilot (HTTP + MCP server). |
+| Language & data access | Go 1.26, `net/http`, pgx/v5 + **sqlc** (type-safe SQL, one generated package per service), **goose** migrations embedded in the binary | sqlc keeps the hot-path SQL exactly as written (one-statement reserve) with compile-time types; goose runs on boot under a Postgres advisory lock so N replicas can start together. |
+| Observability | slog JSON logs with `correlation_id` (propagated over HTTP and inside events), Prometheus RED metrics, Grafana dashboard + built-in live dashboard, AI ops copilot (HTTP + MCP server). |
 
 ## Services
 
@@ -35,7 +36,7 @@ a checkout that degrades instead of falling over, and a catalog that reflects sh
 5. Gateway: auth, rate limit, waiting room, backpressure, eval hooks.
 6. Notification worker.
 7. Observability + AI ops copilot + MCP server + dashboards.
-8. k6 load test + Node load runner + evidence; chaos test.
+8. k6 load test (+ reproducible CI load-test workflow) + evidence; chaos test.
 9. Bonus: nearest-store fulfilment, restock suggestions, Kubernetes/Helm.
 10. Docs: architecture, consistency model, races, 10x analysis.
 

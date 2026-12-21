@@ -15,9 +15,41 @@ ops-copilot: scrapes metrics + reads structured logs → answers "why did checko
 | Architecture, consistency model, hardest race, broker choice, 10x analysis | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | Event schemas | [docs/EVENTS.md](docs/EVENTS.md) · [contracts/events](contracts/events) |
 | API (OpenAPI 3.1) | [contracts/openapi.yaml](contracts/openapi.yaml) · Swagger UI at `/docs` |
-| Load test evidence | [loadtest/results/RESULTS.md](loadtest/results/RESULTS.md) |
+| Load test evidence | [loadtest/results/RESULTS.md](loadtest/results/RESULTS.md) · reproducible in CI (`.github/workflows/loadtest.yml`) |
 | Demo script for the walkthrough | [docs/DEMO.md](docs/DEMO.md) |
-| Plan | [PLAN.md](PLAN.md) |
+
+## Tech stack
+
+| Concern | Choice |
+|---|---|
+| Language | **Go 1.26** — one static binary (`blinkut`) for every service and operator tool |
+| HTTP | standard library `net/http` (Go 1.22+ routing), custom middleware kit (`internal/platform/httpx`) |
+| Database | **PostgreSQL 16** via **pgx/v5** (pgxpool), one schema per service |
+| Data access | **sqlc** — type-safe Go generated from plain SQL (`db/queries` → `internal/<service>/<service>db`) |
+| Migrations | **goose** — SQL migrations in `db/migrations`, embedded in the binary, applied on boot under a Postgres advisory lock |
+| Broker / cache / limits | **Redis 7** via go-redis/v9: Streams (event bus, 16 partitions, consumer groups), Lua (rate limit, waiting room), cache |
+| Auth | golang-jwt/v5 — user JWT at the edge, audience-scoped 60 s internal JWTs between services |
+| Observability | `log/slog` JSON logs with correlation ids, Prometheus `client_golang` RED metrics, Grafana dashboard |
+| AI ops | rules engine + Claude (Messages API, tool use), MCP server over stdio |
+| Tests | `go test` (unit, integration on real Postgres/Redis, event contract tests, in-process e2e), k6 load test, chaos test |
+| Deploy | distroless Docker image, docker-compose, Helm chart, Render blueprint, GitHub Actions |
+
+Why sqlc over an ORM: the zero-oversell guarantee lives in one hand-written SQL statement
+(conditional decrement + reservation + outbox in a single CTE). sqlc keeps that SQL exactly as written and still
+gives compile-time-checked Go types; CI fails if the generated code drifts from the SQL (`sqlc diff`).
+
+## Layout
+
+```
+cmd/blinkut/            single binary: serve | migrate | mcp | dlq | replay | chaos | incident
+db/migrations/          goose migrations (embedded)          db/queries/   sqlc queries per service
+internal/platform/      config, logx, metrics, httpx (server+client), auth, events (outbox relay, consumer, DLQ), store
+internal/inventory/     stock truth, reservations, sweeper    internal/checkout/   orders + payment saga
+internal/catalog/       CQRS read model + caches              internal/gateway/    edge: auth, limits, waiting room
+internal/payment/       mock PSP                              internal/notification/  order notifications
+internal/ops/           AI ops copilot, MCP, dashboard        internal/e2e/        end-to-end tests
+contracts/  deploy/  loadtest/  docs/
+```
 
 ## Quick start
 
@@ -28,12 +60,12 @@ docker compose up --build
 # Live ops dashboard + AI copilot http://localhost:8085/dashboard   Grafana http://localhost:3000
 ```
 
-**Local (Node 22, Postgres 16, Redis 7):**
+**Local (Go 1.26, Postgres 16, Redis 7):**
 ```bash
-npm ci
-cp .env.example .env            # EVAL_ENABLED=true turns on the test hooks
-npm run build && SERVICE=all EVAL_ENABLED=true node dist/main.js   # every service in one process
-# or one process per service: SERVICE=gateway node dist/main.js, SERVICE=inventory …, etc.
+make run                      # migrate + every service in one process (EVAL_ENABLED=true)
+SERVICE=gateway ./bin/blinkut # or one process per service: gateway, inventory, checkout, catalog, payment-mock, notification, ops-copilot
+make test                     # unit + integration + contract + e2e (uses blinkut_test DB and Redis DB 1)
+make generate                 # sqlc generate after editing db/queries or db/migrations
 ```
 
 **One-click public deploy:** `render.yaml` (Render Blueprint: one container `SERVICE=all` + managed Postgres + Key Value).
@@ -57,25 +89,25 @@ curl -s "$B/api/eval/stats?store_id=s1&product_id=p1"                        # -
 
 | Req | Where | How |
 |---|---|---|
-| **M1** services & contracts | `src/services/*`, `contracts/` | 7 services (+ broker), schema-per-service, OpenAPI 3.1, JSON Schema per event (contract-tested), user JWT at the edge + audience-scoped internal JWTs between services |
-| **M2** inventory, zero oversell | `src/services/inventory/repo.ts` | single-statement conditional decrement + reservation + outbox; `CHECK (available>=0)` and `available+reserved+sold=total`; reserve → hold → confirm/release; TTL sweeper with `SKIP LOCKED`; tests hammer one SKU with 3,000 concurrent reserves |
-| **M3** checkout saga | `src/services/checkout/saga.ts` | orchestrated saga, mock PSP with delayed/signed/dropped/duplicated/declined webhooks, compensation (release, refund), deadline recovery, idempotency at every hop |
-| **M4** event-driven sync | `src/lib/events.ts`, `src/services/catalog` | transactional outbox (no dual writes), relay leader, 16 ordered partitions, idempotent version-guarded consumers, read model < 1 s, replay (rewind / atomic rebuild) |
-| **M5** spike protection | `src/services/gateway` | one-round-trip Lua edge admission (sold-out fast path, per-user token bucket, FIFO waiting room), in-flight cap, circuit breakers, per-SKU bulkhead, event-invalidated L1/L2 cache + stale-if-error; catalog never calls inventory |
-| **M6** load test | `loadtest/flash-sale.js` | k6: browse + flash scenarios, reserve → checkout → double-tap retry; reports req/s, p95, error rate and audited **oversell count** (threshold `==0`) |
-| **M7** observability & AI ops | `src/lib/logger.ts`, `src/lib/metrics.ts`, `src/services/ops-copilot` | correlation ids across HTTP, events and the PSP round-trip; RED + business metrics; Grafana + built-in dashboard; AI copilot (rules engine + Claude tool use) and an MCP server |
-| **G1** chaos | `npm run chaos` | SIGKILL a consumer mid-flow → lease takeover + `XAUTOCLAIM` → 0 events lost |
-| **G2** DLQ + replay | `npm run dlq -- list|replay <group>` | poison events → `dlq:<group>` after 5 attempts |
+| **M1** services & contracts | `internal/*`, `contracts/` | 7 services (+ broker), schema-per-service with per-service sqlc packages, OpenAPI 3.1, JSON Schema per event (contract-tested), user JWT at the edge + audience-scoped internal JWTs |
+| **M2** inventory, zero oversell | `db/queries/inventory.sql`, `internal/inventory` | single-statement conditional decrement + reservation + outbox; `CHECK (available>=0)` and `available+reserved+sold=total`; reserve → hold → confirm/release; TTL sweeper with `SKIP LOCKED`; tests fire 3,000 concurrent reserves at one SKU |
+| **M3** checkout saga | `internal/checkout/saga.go` | orchestrated saga, mock PSP with delayed/signed/dropped/duplicated/declined webhooks, compensation (release, refund), deadline recovery, idempotency at every hop |
+| **M4** event-driven sync | `internal/platform/events`, `internal/catalog` | transactional outbox (no dual writes), relay leader, 16 ordered partitions, idempotent version-guarded consumers, read model < 1 s, replay (rewind / atomic rebuild) |
+| **M5** spike protection | `internal/gateway` | one-round-trip Lua edge admission (sold-out fast path, per-user token bucket, FIFO waiting room), in-flight cap, circuit breakers, per-SKU bulkhead, event-invalidated L1/L2 cache + stale-if-error; catalog never calls inventory |
+| **M6** load test | `loadtest/flash-sale.js` | k6: browse + flash scenarios, reserve → checkout → double-tap retry; reports req/s, p95, error rate and audited **oversell count** (threshold `==0`); same run reproducible in CI |
+| **M7** observability & AI ops | `internal/platform/logx`, `internal/platform/metrics`, `internal/ops` | correlation ids across HTTP, events and the PSP round-trip; RED + business metrics; Grafana + built-in dashboard; AI copilot (rules engine + Claude tool use) and an MCP server |
+| **G1** chaos | `blinkut chaos` | SIGKILL a consumer mid-flow → lease takeover + `XAUTOCLAIM` → 0 events lost (runs in CI) |
+| **G2** DLQ + replay | `blinkut dlq list\|replay <group>` | poison events → `dlq:<group>` after 5 attempts |
 | **Bonus** | | nearest-store fulfilment (`POST /api/cart/reserve-nearest`), restock suggestions from sales velocity (`GET /api/stores/:id/restock-suggestions`), Helm chart + Kubernetes manifests |
 
-## Tests
+## Operator commands
 ```bash
-npm test          # 25 tests: concurrency/oversell, state-machine races, projector idempotency/ordering,
-                  # e2e saga (happy, decline, outage→timeout, late success→refund), idempotency, webhook security,
-                  # event contracts, rate limiting/bulkhead, copilot time parsing
-npm run chaos     # G1
-npm run load      # k6 (needs k6) — see loadtest/flash-sale.js header for knobs
-npm run incident  # AI-ops demo: injects a fault, then asks the copilot what happened
+blinkut chaos                     # G1 chaos test
+blinkut dlq depth | list <group> | replay <group> [ids...]
+blinkut replay rebuild | rewind   # rebuild the read model from the event log / rewind the consumer group
+blinkut incident [inventory|payment]   # inject a fault, then ask the copilot what happened
+blinkut mcp                       # AI ops copilot as an MCP server (stdio)
+k6 run -e BASE_URL=… loadtest/flash-sale.js
 ```
 
 ## Configuration

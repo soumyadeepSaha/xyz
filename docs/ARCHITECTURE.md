@@ -134,11 +134,11 @@ the judges can run with `docker compose up`.
   A Redis lease (`SET NX PX`, renewed by compare-and-pexpire) makes exactly one consumer instance own a partition at a
   time and it processes that partition strictly in order. Version guards make ordering bugs harmless anyway.
 * **At-least-once + recovery:** consumer groups; ack after the handler commits. On takeover the new owner
-  `XAUTOCLAIM`s the previous owner's pending entries before reading new ones (`npm run chaos`: SIGKILL mid-flow,
+  `XAUTOCLAIM`s the previous owner's pending entries before reading new ones (`blinkut chaos`: SIGKILL mid-flow,
   0 lost).
 * **Replay:** two levels — rewind a consumer group (`XGROUP SETID … 0`) or rebuild the read model from the durable
   outbox tables (published rows are kept as the event log) in one transaction (readers see the old model until commit).
-* **DLQ:** after 5 attempts with backoff an event goes to `dlq:<group>` with the error; `npm run dlq -- list|replay`.
+* **DLQ:** after 5 attempts with backoff an event goes to `dlq:<group>` with the error; `blinkut dlq list|replay <group>`.
 * **Operational fit:** we already need Redis for rate limits, the waiting room, the sold-out fast path and caching;
   a second stateful system (Kafka + ZooKeeper/KRaft) would add risk for a hackathon-scale deploy.
 
@@ -166,11 +166,12 @@ consumer contract stay identical (see §7).
 
 ## 7. What breaks first at 10x (500k units, ~30k req/s at 8 PM)
 
-Measured on our box (see `loadtest/results/RESULTS.md`): reserve stays fast; the checkout settlement path saturates
-first. In order:
+Measured in CI (see `loadtest/results/RESULTS.md`): the spike itself (Run A) is easy, with p95 under 12 ms at about 1.4k req/s.
+Sustained full-saga traffic on one SKU (Run B) shows what saturates first, in order:
 
-1. **The hot stock row.** Every reserve/confirm/release for one (store, product) serialises on one row lock (~1–2 ms
-   each). Ceiling ≈ 1–2k transitions/s per SKU per store. *Fix:* stock **buckets** — split a SKU's stock into K
+1. **The hot stock row.** Every reserve/confirm/release for one (store, product) serialises on one row lock, held
+   until the commit's WAL flush. Measured in CI (Run B): ≈ 600 row transitions/s (~280 complete orders/s) on one
+   SKU before the per-SKU bulkhead starts shedding with 429. *Fix:* stock **buckets** — split a SKU's stock into K
    sub-rows (`bucket = hash(user) % K`, fall back to scanning siblings when one is empty); the conservation CHECK holds
    per bucket, so zero-oversell is preserved. Alternative: Redis Lua decrement as the admission gate with Postgres as
    the ledger (async reconciliation) — faster, but two sources of truth; we chose not to start there.
@@ -188,7 +189,7 @@ them can produce an oversell, a double charge or a double confirm.
 
 ## 8. Observability
 
-* **Logs:** pino JSON, one line per event, with `service`, `correlation_id`, `user_id`. The correlation id is set at
+* **Logs:** `log/slog` JSON, one line per event, with `service`, `correlation_id`, `user_id`. The correlation id is set at
   the gateway (or accepted from `x-correlation-id`), propagated on every internal call, stored in every event
   envelope, sent to the payment provider and echoed back on its webhook — so one id follows a purchase from the
   click to the notification. Expected outcomes (2xx/404/409/429) are sampled; failures are always logged and shipped.
@@ -196,7 +197,7 @@ them can produce an oversell, a double charge or a double confirm.
   reservations by result, saga outcomes and compensations, saga step latency, upstream latency, outbox backlog and
   relay delay, consumer outcomes and end-to-end lag, bulkhead queue, shed reasons. Grafana dashboard in
   `deploy/grafana`, live built-in dashboard at `:8085/dashboard`.
-* **AI ops copilot** (`POST /api/ops/ask`, MCP server `npm run mcp`): parses the time in the question (team time
+* **AI ops copilot** (`POST /api/ops/ask`, MCP server `blinkut mcp`): parses the time in the question (team time
   zone), compares the window with the previous 10 minutes, groups error log signatures, finds metric anomalies and
   "what changed" events, matches known failure patterns (provider outage, slow inventory, pool exhaustion, load spike,
   pipeline failures) and answers with evidence, first-error time, peak minute, blast radius, actions and traces to

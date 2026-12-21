@@ -76,5 +76,5 @@ Consumers: **notification** (one message per event, idempotent).
 
 * At-least-once delivery; handlers are idempotent (`processed_events` + `version` guards).
 * Ordered per partition key (single owner per partition via Redis lease).
-* Poison messages: 5 attempts with exponential backoff, then `dlq:<group>` (`npm run dlq -- list|replay <group>`).
-* Replay: `npm run replay -- rebuild` (read model from the event log, atomic) or `npm run replay -- rewind`.
+* Poison messages: 5 attempts with exponential backoff, then `dlq:<group>` (`blinkut dlq list|replay <group>`).
+* Replay: `blinkut replay rebuild` (read model from the event log, atomic) or `blinkut replay rewind`.
