@@ -1,19 +1,15 @@
-# One image, every service (SERVICE env selects which one runs).
-FROM node:22-alpine AS build
-WORKDIR /app
-COPY package.json package-lock.json ./
-RUN npm ci
-COPY tsconfig.json ./
-COPY src ./src
-RUN npm run build && npm prune --omit=dev
+# One static binary for every service and tool (SERVICE env / subcommand selects the role).
+FROM golang:1.25-alpine AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/blinkut ./cmd/blinkut
 
-FROM node:22-alpine
+FROM gcr.io/distroless/static-debian12:nonroot
 WORKDIR /app
-ENV NODE_ENV=production
-COPY --from=build /app/node_modules ./node_modules
-COPY --from=build /app/dist ./dist
-COPY package.json ./
+COPY --from=build /out/blinkut /usr/local/bin/blinkut
 COPY contracts ./contracts
-USER node
+USER nonroot:nonroot
 EXPOSE 8080
-CMD ["node", "dist/main.js"]
+ENTRYPOINT ["/usr/local/bin/blinkut"]
