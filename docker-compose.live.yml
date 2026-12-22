@@ -1,0 +1,45 @@
+# What a public server needs on top of docker-compose.yml: HTTPS in front, no other port open to the internet,
+# secrets of its own, data that survives a restart, and Postgres and Redis sized for 4 CPUs and 16 GB.
+#   docker compose -f docker-compose.yml -f docker-compose.live.yml up -d --build
+# deploy/gcp/server.sh writes the .env file with SITE_HOST and the secrets, then starts this.
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [gateway]
+    ports: ["80:80", "443:443", "443:443/udp"]
+    environment: { SITE_HOST: "${SITE_HOST:?run deploy/gcp/server.sh, it sets SITE_HOST}" }
+    volumes: ["./deploy/gcp/Caddyfile:/etc/caddy/Caddyfile:ro", "caddy-data:/data"]
+
+  postgres:
+    restart: unless-stopped
+    ports: !reset []
+    shm_size: 256mb
+    # Commits stay durable (synchronous_commit=on). The larger WAL only spreads checkpoints out, so that none lands
+    # in the middle of a sale.
+    command: ["postgres", "-c", "max_connections=400", "-c", "shared_buffers=2GB", "-c", "effective_cache_size=8GB", "-c", "max_wal_size=8GB", "-c", "checkpoint_timeout=30min", "-c", "synchronous_commit=on"]
+    volumes: ["postgres-data:/var/lib/postgresql/data"]
+  redis:
+    restart: unless-stopped
+    ports: !reset []
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory", "2gb", "--maxmemory-policy", "noeviction"]
+    volumes: ["redis-data:/data"]
+
+  gateway:
+    ports: !reset []
+    environment:
+      CLIENT_IP_HEADER: X-Real-IP # Caddy always overwrites it, so callers cannot fake their address
+      DEMO_TOKEN: "${DEMO_TOKEN:-}"
+      FLASH_ADMIT_PER_SEC: "${FLASH_ADMIT_PER_SEC:-300}"
+  ops-copilot:
+    ports: !reset []
+
+  # The live dashboard covers these; start them with: docker compose --profile monitoring up -d
+  prometheus:
+    profiles: [monitoring]
+    ports: !override ["127.0.0.1:9090:9090"]
+  grafana:
+    profiles: [monitoring]
+    ports: !override ["127.0.0.1:3000:3000"]
+
+volumes: { caddy-data: {}, postgres-data: {}, redis-data: {} }

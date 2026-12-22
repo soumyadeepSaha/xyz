@@ -1,12 +1,14 @@
-# One-click public deployment on Render (Blueprint): one container running every service (SERVICE=all),
-# managed Postgres and Redis-compatible Key Value. Dashboard -> New -> Blueprint -> pick this repo.
+# The small alternative to deploy/gcp: one container running every service (SERVICE=all) on Render, with managed
+# Postgres and Redis-compatible Key Value. Dashboard -> New -> Blueprint -> pick this repo.
 # The plans below are paid; check Render's current prices before you click deploy. After it is live, run
 #   blinkut verify https://<your-url>
+# Region: Singapore is the closest to India. Render cannot move a service or database later.
 services:
   - type: web
     name: blinkut-flash-sale
     runtime: docker
-    plan: standard
+    region: singapore
+    plan: 1c-2g
     healthCheckPath: /health
     envVars:
       - { key: SERVICE, value: all }
@@ -17,9 +19,6 @@ services:
       # Redis stays under the plan's 250 clients; the waiting room admits what one instance can check out.
       - { key: REDIS_POOL, value: "200" }
       - { key: FLASH_ADMIT_PER_SEC, value: "100" }
-      # Payments still fail sometimes, but rarely enough not to look like a bug. To see a failure on demand, send
-      # X-Simulate-Payment: decline (or lost_webhook) with POST /api/checkout.
-      - { key: PAYMENT_DECLINE_RATE, value: "0.02" }
       # Render sits behind Cloudflare, which overwrites this header; X-Forwarded-For can be forged by callers.
       - { key: CLIENT_IP_HEADER, value: CF-Connecting-IP }
       # Password for POST /api/eval/incident (AI ops demo). Read it in the dashboard; keep it to yourself.
@@ -34,10 +33,14 @@ services:
         fromService: { type: keyvalue, name: blinkut-redis, property: connectionString }
   - type: keyvalue
     name: blinkut-redis
-    plan: starter
+    region: singapore
+    plan: 256mb
     maxmemoryPolicy: noeviction
     ipAllowList: []
 databases:
   - name: blinkut-db
-    plan: basic-1gb
+    region: singapore
+    plan: 0.5c-1g
+    diskSizeGB: 5
+    postgresMajorVersion: "16" # the version all tests run on
     databaseName: blinkut

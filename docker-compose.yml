@@ -1,7 +1,7 @@
 # Full topology: every service in its own container, 2x inventory and 2x catalog replicas,
 # Postgres, Redis (broker + cache + limits), Prometheus and Grafana.
-#   docker compose up --build        -> API http://localhost:8080  docs /docs
-#                                       ops dashboard http://localhost:8085/dashboard  Grafana http://localhost:3000
+#   docker compose up --build        -> front page http://localhost:8080  Grafana http://localhost:3000
+# For a public server, docker-compose.live.yml adds HTTPS and closes every other port (see deploy/gcp).
 x-app: &app
   build: .
   restart: unless-stopped
@@ -9,7 +9,7 @@ x-app: &app
     postgres: { condition: service_healthy }
     redis: { condition: service_healthy }
   environment: &env
-    DATABASE_URL: postgres://postgres:postgres@postgres:5432/blinkut
+    DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/blinkut
     REDIS_URL: redis://redis:6379
     JWT_SECRET: ${JWT_SECRET:-dev-user-jwt-secret-change-me}
     INTERNAL_JWT_SECRET: ${INTERNAL_JWT_SECRET:-dev-internal-secret-change-me}
@@ -28,7 +28,7 @@ x-app: &app
 services:
   postgres:
     image: postgres:16-alpine
-    environment: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: blinkut }
+    environment: { POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-postgres}", POSTGRES_DB: blinkut }
     command: ["postgres", "-c", "max_connections=400", "-c", "shared_buffers=256MB", "-c", "synchronous_commit=on"]
     healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres"], interval: 2s, retries: 30 }
     ports: ["5432:5432"]

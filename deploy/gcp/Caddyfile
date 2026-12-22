@@ -1,0 +1,19 @@
+# HTTPS for the site: Caddy gets and renews the certificate by itself. Plain http:// on the server's address keeps
+# working too, so trouble with a certificate cannot take the site down.
+(site) {
+	encode zstd gzip
+	reverse_proxy gateway:8080 {
+		header_up X-Real-IP {remote_host}
+		transport http {
+			keepalive_idle_conns_per_host 1024
+		}
+	}
+}
+
+{$SITE_HOST} {
+	import site
+}
+
+http:// {
+	import site
+}

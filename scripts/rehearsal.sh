@@ -10,14 +10,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export DATABASE_URL="${DATABASE_URL:-postgres://postgres:postgres@localhost:5432/blinkut?sslmode=disable}"
 export REDIS_URL="${REDIS_URL:-redis://localhost:6379/0}"
-export SERVICE=all PORT="${PORT:-10000}" EVAL_ENABLED=true DEMO_TOKEN=rehearsal REDIS_POOL=200 PAYMENT_DECLINE_RATE=0.02
+export SERVICE=all PORT="${PORT:-10000}" EVAL_ENABLED=true DEMO_TOKEN=rehearsal REDIS_POOL=200
 export FLASH_ADMIT_PER_SEC="${FLASH_ADMIT_PER_SEC:-100}"
 export BASE_URL="http://localhost:$PORT"
 log="$(mktemp)"
 [ -x bin/blinkut ] || go build -o bin/blinkut ./cmd/blinkut
 
 if [ -n "${IMAGE:-}" ]; then
-  cid=$(docker run -d --network host -e DATABASE_URL -e REDIS_URL -e SERVICE -e PORT -e EVAL_ENABLED -e DEMO_TOKEN -e REDIS_POOL -e PAYMENT_DECLINE_RATE -e FLASH_ADMIT_PER_SEC "$IMAGE")
+  cid=$(docker run -d --network host -e DATABASE_URL -e REDIS_URL -e SERVICE -e PORT -e EVAL_ENABLED -e DEMO_TOKEN -e REDIS_POOL -e FLASH_ADMIT_PER_SEC "$IMAGE")
   trap 'docker rm -f "$cid" >/dev/null' EXIT
   logs() { docker logs "$cid" >"$log" 2>&1; }
 else
@@ -32,7 +32,7 @@ echo "== the judges' steps"
 
 if command -v k6 >/dev/null; then
   echo "== spike"
-  k6 run -q --no-usage-report --no-thresholds -e PEAK_RPS="${PEAK_RPS:-600}" -e BROWSE_RPS=100 -e DURATION="${DURATION:-20s}" \
+  k6 run -q --no-usage-report --no-thresholds -e PEAK_RPS="${PEAK_RPS:-600}" -e BROWSE_RPS=100 -e DURATION="${DURATION:-20}" \
     -e STOCK=50000 -e USERS=1000 loadtest/flash-sale.js 2>&1 | grep -v 'level=' | tee /tmp/rehearsal-k6.txt
   grep -Eq '^oversell_count +0$' /tmp/rehearsal-k6.txt || { echo "FAIL: oversell"; exit 1; }
 fi

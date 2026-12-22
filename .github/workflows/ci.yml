@@ -52,11 +52,11 @@ jobs:
       - name: chaos test (kill a consumer mid-flow)
         run: go build -o bin/blinkut ./cmd/blinkut && ./bin/blinkut chaos
         env: { OPS_LOG_SHIP: "false", LOG_LEVEL: warn, PARTITION_LEASE_MS: "3000" }
-      - name: smoke load test (k6)
+      - name: the load test, as the judges run it
         run: |
           curl -sSL https://github.com/grafana/k6/releases/download/v0.54.0/k6-v0.54.0-linux-amd64.tar.gz | tar xz
           EVAL_ENABLED=true LOG_LEVEL=warn ./bin/blinkut & sleep 5
-          ./k6-v0.54.0-linux-amd64/k6 run --no-usage-report -e PEAK_RPS=200 -e BROWSE_RPS=50 -e DURATION=15s -e STOCK=100 -e USERS=300 loadtest/flash-sale.js
+          ./k6-v0.54.0-linux-amd64/k6 run --no-usage-report loadtest/flash-sale.js
   helm:
     runs-on: ubuntu-latest
     steps:
@@ -87,3 +87,39 @@ jobs:
       - run: curl -sSL https://github.com/grafana/k6/releases/download/v0.54.0/k6-v0.54.0-linux-amd64.tar.gz | sudo tar xz -C /usr/local/bin --strip-components=1
       - run: scripts/rehearsal.sh
         env: { IMAGE: blinkut, INCIDENTS: "payment inventory", FLASH_ADMIT_PER_SEC: "100" }
+  # The live server on a clean machine: the script that prepares the Google Cloud server brings up every service in
+  # its own container behind HTTPS. Then the judges' steps, a load test, a crash in the middle of a sale and the AI
+  # ops drill.
+  server:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ github.ref }}" }
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - run: go build -o bin/blinkut ./cmd/blinkut
+      - run: curl -sSL https://github.com/grafana/k6/releases/download/v0.54.0/k6-v0.54.0-linux-amd64.tar.gz | sudo tar xz -C /usr/local/bin --strip-components=1
+      - name: set the server up
+        run: sudo env APP="$PWD" UPDATE=no VERIFY=no SITE_HOST=localhost SITE_IP=127.0.0.1 DEMO_TOKEN=ci deploy/gcp/server.sh
+      - name: trust its test certificate
+        run: |
+          sudo docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt /usr/local/share/ca-certificates/caddy.crt
+          sudo update-ca-certificates
+          curl -fsS https://localhost/health
+      - name: only the web ports are open
+        run: |
+          ip="$(hostname -I | cut -d' ' -f1)"
+          nc -z -w2 "$ip" 443
+          for p in 3000 5432 6379 8080 8081 8085 9090; do if nc -z -w1 "$ip" $p; then echo "port $p is open"; exit 1; fi; done
+      - name: the judges' steps, over HTTPS
+        run: ./bin/blinkut verify https://localhost
+      - name: the load test, as the judges run it
+        run: k6 run -q --no-usage-report -e BASE_URL=https://localhost loadtest/flash-sale.js
+      - name: crash one inventory copy in the middle of a sale
+        run: sudo scripts/crash.sh https://localhost
+      - name: AI ops drill
+        run: sudo deploy/gcp/drill.sh
+      - name: logs
+        if: failure()
+        run: sudo docker compose ps; sudo docker compose logs --tail 60
