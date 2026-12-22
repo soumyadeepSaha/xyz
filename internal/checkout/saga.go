@@ -516,7 +516,7 @@ func (s *Saga) recheckPayments(ctx context.Context) int {
 	if err != nil {
 		return 0
 	}
-	settled := 0
+	settled, failures := 0, 0
 	for _, w := range waiting {
 		r, err := s.pay.do(ctx, "GET", "/v1/payments/"+*w.PaymentID, nil, "")
 		if err != nil {
@@ -545,6 +545,9 @@ func (s *Saga) recheckPayments(ctx context.Context) int {
 		})
 		if err != nil {
 			s.log.WarnContext(ctx, "payment recheck failed; will retry", "event", "payment_recheck_failed", "order_id", w.ID, "err", err.Error())
+			if failures++; failures == 3 {
+				return settled // inventory is struggling: do not hold up the rest of the recovery loop
+			}
 			continue
 		}
 		settled++

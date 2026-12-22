@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/soumyadeepSaha/xyz/internal/ops"
 	"github.com/soumyadeepSaha/xyz/internal/testutil"
 )
 
@@ -46,6 +47,40 @@ func TestLostWebhookIsRecheckedBeforeTheDeadline(t *testing.T) {
 		t.Fatalf("want one confirm from the recheck, got %d: %s", n, saga)
 	}
 	if s := stats(t, st); s["sold"].(float64) != 1 || s["reserved"].(float64) != 0 || s["invariant_ok"] != true {
+		t.Fatalf("stats %v", s)
+	}
+}
+
+// The provider really does send some webhooks twice; the second copy must change nothing.
+func TestProviderDuplicatesAreDeliveredAndIgnored(t *testing.T) {
+	payKnobs(t, map[string]any{"declineRate": 0, "outage": false, "duplicateRate": 1, "dropRate": 0})
+	defer payKnobs(t, map[string]any{"duplicateRate": 0.5, "dropRate": 0.3})
+	count := func() float64 {
+		r, err := http.Get("http://127.0.0.1:18083/metrics")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Body.Close()
+		b, _ := io.ReadAll(r.Body)
+		for _, x := range ops.ParseProm(string(b)) {
+			if x.Name == "payment_webhooks_received_total" && x.Labels["result"] == "duplicate" {
+				return x.Value
+			}
+		}
+		return 0
+	}
+	before := count()
+	st, users := setup(t, 3, 1)
+	start := time.Now()
+	if _, o := buy(t, st, users[0], ""); o["status"] != "CONFIRMED" || time.Since(start) > 2*time.Second {
+		t.Fatalf("order after %s: %v", time.Since(start), o)
+	}
+	for end := time.Now().Add(6 * time.Second); count() == before; time.Sleep(200 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the duplicate webhook never arrived")
+		}
+	}
+	if s := stats(t, st); s["sold"].(float64) != 1 || s["invariant_ok"] != true {
 		t.Fatalf("stats %v", s)
 	}
 }
@@ -128,7 +163,10 @@ func TestCopilotExplainsAPaymentOutage(t *testing.T) {
 	if r := do(t, "POST", "/api/eval/incident", map[string]any{"kind": "payment"}, map[string]string{"X-Demo-Token": "demo-secret"}); r.Status != 200 {
 		t.Fatalf("incident %d %v", r.Status, r.Body)
 	}
-	defer payKnobs(t, map[string]any{"outage": false})
+	defer func() {
+		payKnobs(t, map[string]any{"outage": false})
+		time.Sleep(3200 * time.Millisecond) // let checkout's payment breaker close again before the next test
+	}()
 	loc, err := time.LoadLocation("Asia/Kolkata")
 	if err != nil {
 		t.Fatal(err)

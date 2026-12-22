@@ -5,7 +5,7 @@ on:
     inputs:
       peak_rps: { description: "reserve arrival rate at peak", default: "1500" }
   push:
-    branches: [go-rewrite]
+    branches: [main]
     paths: [".github/workflows/loadtest.yml", "loadtest/**"]
 jobs:
   k6:

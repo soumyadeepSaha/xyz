@@ -123,6 +123,14 @@ func (teeWriter) Write(p []byte) (int, error) {
 
 var level = new(slog.LevelVar)
 
+// utcTime writes timestamps in UTC whatever the host's zone, so logs from every service sort and compare as text.
+func utcTime(groups []string, a slog.Attr) slog.Attr {
+	if len(groups) == 0 && a.Key == slog.TimeKey {
+		a.Value = slog.TimeValue(a.Value.Time().UTC())
+	}
+	return a
+}
+
 // SetLevel sets the global minimum level ("debug", "info", "warn", "error").
 func SetLevel(s string) {
 	switch strings.ToLower(s) {
@@ -137,7 +145,7 @@ func SetLevel(s string) {
 	}
 }
 
-var base = slog.New(ctxHandler{slog.NewJSONHandler(teeWriter{}, &slog.HandlerOptions{Level: level})})
+var base = slog.New(ctxHandler{slog.NewJSONHandler(teeWriter{}, &slog.HandlerOptions{Level: level, ReplaceAttr: utcTime})})
 
 // New returns a logger tagged with the service name.
 func New(service string) *slog.Logger { return base.With("service", service) }

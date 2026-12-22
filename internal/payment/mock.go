@@ -56,6 +56,7 @@ type delivery struct {
 	PaymentID string `json:"payment_id"`
 	Type      string `json:"type"`
 	Attempt   int    `json:"attempt"`
+	Copy      int    `json:"copy,omitempty"` // keeps a duplicate a separate member of the schedule (a sorted set)
 }
 
 type Knobs struct {
@@ -209,6 +210,7 @@ func (p *Mock) create(w http.ResponseWriter, r *http.Request) error {
 	d := delivery{EventID: newID("evt_"), PaymentID: x.ID, Type: "payment." + x.Outcome, Attempt: 1}
 	p.schedule(ctx, d, delay)
 	if rand.Float64() < k.DuplicateRate {
+		d.Copy = 1 // same event id, so the receiver must recognise it as a duplicate
 		p.schedule(ctx, d, delay+500*time.Millisecond+time.Duration(rand.IntN(3000))*time.Millisecond)
 	}
 	return httpx.JSON(w, 201, x.public())
