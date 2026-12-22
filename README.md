@@ -27,35 +27,36 @@
 | Units sold vs. stock | **2,000 / 2,000**, oversell **0** (audited from the DB, k6 threshold `== 0`) |
 | Full checkout run | ~280 orders/s; every order settled (CONFIRMED or FAILED, none stuck) |
 | Chaos: SIGKILL a consumer mid-flow | produced 1161 · applied 1161 · **lost 0** |
+| Race detector (`go test -race`) | whole suite, every push |
+| Deployment rehearsal | real image, 100-connection Postgres, public port only: 19 judge checks, a spike and 2 AI ops drills, every push |
+
+> **All 20 diagrams on one page** (components, deployment, classes, tables, sequences, flowcharts, states):
+> [docs/DIAGRAMS.md](docs/DIAGRAMS.md)
 
 ## Contents
 [Architecture](#architecture) · [Life of an order](#life-of-an-order) · [Zero oversell](#zero-oversell-one-statement) ·
 [Reservation states](#reservation-states) · [Saga](#checkout-saga-and-compensation) · [Events](#events-outbox--streams--read-model) ·
 [Spike protection](#spike-protection) · [AI ops copilot](#observability-and-ai-ops-copilot) · [Tech stack](#tech-stack) ·
-[Quick start](#quick-start) · [Requirement map](#how-each-requirement-is-met)
+[Quick start](#quick-start) · [Check a deployment](#check-a-deployment) · [Requirement map](#how-each-requirement-is-met)
 
 ## Architecture
 
 ![Architecture](docs/images/architecture.png)
 
 ```mermaid
-flowchart LR
-    C[Clients<br/>app · k6] -->|JWT| GW
-    PSP[payment-mock<br/>signed webhooks] -->|webhook| GW
-    subgraph GW[gateway · the only public door]
-      direction TB
-      A1[auth] --> A2[rate limit + waiting room] --> A3[breakers + bulkhead]
-    end
-    GW --> INV[(inventory<br/>stock truth)]
-    GW --> CHK[(checkout<br/>orders + saga)]
-    GW --> CAT[(catalog<br/>read model)]
-    CHK -->|hold · confirm · release| INV
-    CHK -->|pay| PSP
-    INV -. outbox .-> RS{{Redis Streams<br/>16 partitions}}
-    CHK -. outbox .-> RS
-    RS --> CAT
-    RS --> NOT[notification worker]
-    OPS[ops-copilot<br/>metrics + logs → RCA] -.-> GW
+flowchart TB
+  C[Buyers, k6, judges] -->|user JWT| GW[gateway :8080<br/>the only public door]
+  GW -->|internal JWT| INV[inventory :8082<br/>stock truth]
+  GW -->|internal JWT| CO[checkout :8083<br/>orders and saga]
+  GW -->|internal JWT| CAT[catalog :8081<br/>read model]
+  GW -->|dashboard, ask, trace| OPS[ops-copilot :8085]
+  CO -->|hold, confirm, release| INV
+  CO -->|pay, query, cancel, refund| PSP[payment-mock :8084]
+  PSP -->|signed webhook| GW
+  INV -.->|outbox relay| RS{{Redis Streams<br/>16 partitions per topic}}
+  CO -.->|outbox relay| RS
+  RS -.->|inventory events| CAT
+  RS -.->|order events| NOT[notification :8086]
 ```
 
 Seven services plus the broker, each with its own Postgres schema. Postgres decides every sale; Redis carries
@@ -68,26 +69,33 @@ is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ```mermaid
 sequenceDiagram
-    autonumber
-    participant U as Client
-    participant G as gateway
-    participant I as inventory
-    participant K as checkout
-    participant P as payment
-    participant N as notification
-    U->>G: POST /api/cart/reserve
-    G->>I: one SQL statement
-    I-->>U: reservation_id (or 409 sold out)
-    U->>G: POST /api/checkout (Idempotency-Key)
-    G->>K: claim key
-    K->>I: hold reservation
-    K-->>U: order PENDING_PAYMENT
-    K-)P: pay (async)
-    P->>G: POST /api/payments/webhook (X-Signature)
-    G->>K: verify · dedupe · lock order
-    K->>I: confirm (reserved → sold)
-    K-)N: order.confirmed event
-    U->>G: GET /api/orders/:id → CONFIRMED
+  autonumber
+  participant U as Buyer
+  participant G as gateway
+  participant I as inventory
+  participant K as checkout
+  participant P as payment
+  participant N as notification
+  U->>G: POST /api/cart/reserve
+  Note over G: in-flight cap, JWT, one Lua script
+  G->>I: reserve
+  Note over I: one SQL statement: stock, reservation, outbox
+  I-->>U: 200 reservation_id, expires_at
+  U->>G: POST /api/checkout + Idempotency-Key
+  G->>K: checkout
+  Note over K: claim (user, key)
+  K->>I: hold: ACTIVE to HELD
+  Note over K: insert order + outbox event
+  K-->>U: 200 PENDING_PAYMENT
+  K-)P: create payment, key order-id
+  P->>G: webhook payment.succeeded, X-Signature
+  G->>K: raw body + signature
+  Note over K: verify HMAC, dedupe event id, lock order
+  K->>I: confirm: reserved to sold
+  Note over K: CONFIRMED + outbox event, commit
+  K-)N: checkout.order.confirmed
+  U->>G: GET /api/orders/id
+  G-->>U: CONFIRMED
 ```
 
 ## Zero oversell: one statement
@@ -111,15 +119,15 @@ Tested with 3,000 concurrent reserves against 250 units: exactly 250 succeed.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> ACTIVE: reserve
-    ACTIVE --> HELD: checkout hold
-    ACTIVE --> EXPIRED: TTL passes (sweeper, SKIP LOCKED)
-    HELD --> CONFIRMED: payment ok
-    HELD --> RELEASED: payment failed / timed out
-    HELD --> EXPIRED: safety net
-    CONFIRMED --> [*]
-    RELEASED --> [*]
-    EXPIRED --> [*]
+  [*] --> ACTIVE: reserve (120 s)
+  ACTIVE --> HELD: checkout holds it (105 s)
+  ACTIVE --> EXPIRED: time runs out
+  HELD --> CONFIRMED: payment succeeded
+  HELD --> RELEASED: payment failed or timed out
+  HELD --> EXPIRED: safety net if the saga died
+  CONFIRMED --> [*]
+  RELEASED --> [*]
+  EXPIRED --> [*]
 ```
 
 Every arrow is a single SQL statement that moves the reservation, the stock counters and the outbox together.
@@ -129,20 +137,44 @@ A unit ends sold or back on the shelf, never both.
 
 ```mermaid
 flowchart TD
-    A[POST /api/checkout + Idempotency-Key] --> B{key seen before?}
-    B -->|yes| R[return the stored response]
-    B -->|no| H[hold reservation]
-    H -->|failed / expired| X[409, nothing to undo]
-    H -->|ok| O[order PENDING_PAYMENT<br/>payment_deadline set]
-    O --> P[charge via PSP, async]
-    P --> W{signed webhook}
-    W -->|bad signature| E[401, ignored]
-    W -->|duplicate event id| D[200, no-op]
-    W -->|succeeded| C{reservation still held?}
-    C -->|yes| CF[confirm → order CONFIRMED]
-    C -->|no, late money| RF[refund → order FAILED]
-    W -->|declined| RL[release stock → order FAILED]
-    O -->|deadline passes, no webhook| RC[recovery worker:<br/>query PSP, then confirm or release]
+  W[webhook arrives] --> S{signature valid and<br/>less than 5 min old?}
+  S -->|no| E[400 invalid_signature]
+  S -->|yes| D{event id seen before?}
+  D -->|yes| DU[200 duplicate]
+  D -->|no| L[lock the order row]
+  L --> T{type}
+  T -->|failed| P1{still<br/>PENDING_PAYMENT?}
+  P1 -->|yes| RL[release stock<br/>order FAILED]
+  P1 -->|no| IG[200, no change]
+  T -->|succeeded| P2{order status}
+  P2 -->|CONFIRMED or REFUNDED| IG
+  P2 -->|FAILED or EXPIRED| RF[refund<br/>order REFUNDED]
+  P2 -->|PENDING_PAYMENT| A{amount matches?}
+  A -->|no| RF
+  A -->|yes| C{inventory confirms?}
+  C -->|yes| OK[order CONFIRMED]
+  C -->|no, stock lost| RF
+  C -->|unreachable| RB[roll back, 503<br/>provider sends it again]
+```
+
+If no webhook comes, the recovery worker settles the order. It rechecks with the provider after 8 s, so a lost
+webhook costs seconds, and gives up at the 45 s deadline:
+
+```mermaid
+flowchart TD
+  T[every 2 s] --> A[1. orders older than 3 s with no payment<br/>create the payment, same key]
+  A --> B{2. next order past its<br/>45 s deadline?}
+  B -->|none left| R[3. orders older than 8 s with a payment<br/>but no webhook: ask the provider]
+  B -->|yes, SKIP LOCKED| Q{provider says}
+  Q -->|succeeded| S[confirm]
+  Q -->|failed or cancelled| F[release, FAILED]
+  Q -->|unknown payment| X[release, EXPIRED]
+  Q -->|refunded| RF[finish the refund]
+  Q -->|pending| C[cancel, release, EXPIRED]
+  Q -->|no usable answer| N[log it, step over this order]
+  Q -->|provider down| Z[stop, try next pass]
+  S & F & X & RF & C & N --> B
+  R --> T
 ```
 
 ## Events: outbox → streams → read model
@@ -170,19 +202,23 @@ partition → in order. A dead consumer's pending events are reclaimed by the ne
 
 ```mermaid
 flowchart TD
-    Q[POST /api/cart/reserve] --> F1{in-flight cap}
-    F1 -->|full| X1[429 overloaded · Retry-After]
-    F1 --> F2{sold-out flag}
-    F2 -->|set| X2[409 sold out, DB untouched]
-    F2 --> F3{per-user token bucket}
-    F3 -->|empty| X3[429 rate_limited · Retry-After]
-    F3 --> F4{FIFO waiting room}
-    F4 -->|not your turn| X4[429 waiting_room · position + ETA]
-    F4 --> F5{circuit breaker}
-    F5 -->|open| X5[429 shedding_load]
-    F5 --> F6{per-SKU bulkhead}
-    F6 -->|queue full| X6[429 backpressure]
-    F6 --> SQL[one SQL statement → 200 or 409]
+  Q[POST /api/cart/reserve] --> F1{more than 4,000<br/>in flight?}
+  F1 -->|yes| X1[429 overloaded]
+  F1 -->|no| J{valid JWT?}
+  J -->|no| XJ[401]
+  J -->|yes| F2{sold-out flag set?}
+  F2 -->|yes| X2[409 sold_out<br/>database untouched]
+  F2 -->|no| F3{user over 10/s?}
+  F3 -->|yes| X3[429 rate_limited]
+  F3 -->|no| F4{their turn in the<br/>waiting room?}
+  F4 -->|no| X4[429 waiting_room<br/>position + Retry-After]
+  F4 -->|yes| F5{inventory breaker open?}
+  F5 -->|yes| X5[429 shedding_load]
+  F5 -->|no| F6{room in the SKU's<br/>bulkhead?}
+  F6 -->|no| X6[429 backpressure]
+  F6 -->|yes| SQL{one SQL statement:<br/>available >= qty?}
+  SQL -->|yes| OK[200 reservation_id]
+  SQL -->|no| NO[409 sold_out]
 ```
 
 Checks 2–4 run as one Redis Lua script (one round-trip). Reads never touch inventory: the catalog serves from an
@@ -192,14 +228,24 @@ lanes, so a browse storm cannot starve payments.
 ## Observability and AI ops copilot
 
 ```mermaid
-flowchart LR
-    SV[every service] -->|/metrics| SC[scraper → ops.metric_points]
-    SV -->|JSON logs + correlation id| LG[Redis stream ops:logs → log signatures]
-    DEP[deploys / config changes] --> CE[change events]
-    SC & LG & CE --> RCA[rules engine RCA]
-    RCA --> LLM[Claude tool use<br/>optional]
-    RCA --> UI[dashboard /dashboard]
-    RCA --> MCP[MCP server · blinkut mcp]
+sequenceDiagram
+  participant E as Engineer or judge
+  participant G as gateway
+  participant O as ops-copilot
+  participant L as Redis ops:logs
+  participant M as ops.metric_points
+  participant C as Claude (optional)
+  E->>G: POST /api/ops/ask
+  G->>O: question
+  Note over O: read the time, pick the window and the 10 min before
+  O->>L: warnings, errors and change events
+  O->>M: rates and p95, window against baseline
+  Note over O: group errors, match known causes, rank them
+  opt ANTHROPIC_API_KEY is set
+    O->>C: evidence + the same tools
+    C-->>O: clearer wording, more evidence
+  end
+  O-->>E: cause, evidence, what changed, next steps
 ```
 
 Ask it *"why did checkout errors spike at 20:03?"* and it compares windows, finds the new error signature and the
@@ -207,6 +253,7 @@ change that preceded it, and answers with evidence.
 
 | More detail | |
 |---|---|
+| Every diagram | [docs/DIAGRAMS.md](docs/DIAGRAMS.md) |
 | Architecture, consistency model, hardest race, broker choice, 10x analysis | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | Event schemas | [docs/EVENTS.md](docs/EVENTS.md) · [contracts/events](contracts/events) |
 | API (OpenAPI 3.1) | [contracts/openapi.yaml](contracts/openapi.yaml) · Swagger UI at `/docs` |
@@ -226,7 +273,7 @@ change that preceded it, and answers with evidence.
 | Auth | golang-jwt/v5 — user JWT at the edge, audience-scoped 60 s internal JWTs between services |
 | Observability | `log/slog` JSON logs with correlation ids, Prometheus `client_golang` RED metrics, Grafana dashboard |
 | AI ops | rules engine + Claude (Messages API, tool use), MCP server over stdio |
-| Tests | `go test` (unit, integration on real Postgres/Redis, event contract tests, in-process e2e), k6 load test, chaos test |
+| Tests | `go test -race` (unit, integration on real Postgres/Redis, event contract tests, in-process e2e), k6 load test, chaos test, deployment rehearsal |
 | Deploy | distroless Docker image, docker-compose, Helm chart, Render blueprint, GitHub Actions |
 
 Why sqlc over an ORM: the zero-oversell guarantee lives in one hand-written SQL statement
@@ -236,14 +283,14 @@ gives compile-time-checked Go types; CI fails if the generated code drifts from 
 ## Layout
 
 ```
-cmd/blinkut/            single binary: serve | migrate | mcp | dlq | replay | chaos | incident
+cmd/blinkut/            single binary: serve | migrate | verify | mcp | dlq | replay | chaos | incident
 db/migrations/          goose migrations (embedded)          db/queries/   sqlc queries per service
 internal/platform/      config, logx, metrics, httpx (server+client), auth, events (outbox relay, consumer, DLQ), store
 internal/inventory/     stock truth, reservations, sweeper    internal/checkout/   orders + payment saga
 internal/catalog/       CQRS read model + caches              internal/gateway/    edge: auth, limits, waiting room
 internal/payment/       mock PSP                              internal/notification/  order notifications
 internal/ops/           AI ops copilot, MCP, dashboard        internal/e2e/        end-to-end tests
-contracts/  deploy/  loadtest/  docs/
+contracts/  deploy/  loadtest/  scripts/  docs/
 ```
 
 ## Quick start
@@ -252,7 +299,7 @@ contracts/  deploy/  loadtest/  docs/
 ```bash
 docker compose up --build
 # API http://localhost:8080   Swagger http://localhost:8080/docs
-# Live ops dashboard + AI copilot http://localhost:8085/dashboard   Grafana http://localhost:3000
+# Live ops dashboard + AI copilot http://localhost:8080/dashboard   Grafana http://localhost:3000
 ```
 
 **Local (Go 1.26, Postgres 16, Redis 7):**
@@ -266,6 +313,16 @@ make generate                 # sqlc generate after editing db/queries or db/mig
 **One-click public deploy:** `render.yaml` (Render Blueprint: one container `SERVICE=all` + managed Postgres + Key Value).
 Kubernetes: `helm install blinkut deploy/helm/blinkut` (HPA, PDB, probes, per-service deployments).
 
+Render's plans in the blueprint are paid; check current prices first. Leave `ANTHROPIC_API_KEY` unset on a public
+deployment: `/api/ops/ask` is open to everyone, and the copilot works without it.
+
+## Check a deployment
+```bash
+blinkut verify https://<your-url>    # the judges' steps: 300 buyers for 50 units, checkout, decline, lost webhook, bonuses…
+make rehearsal                       # before deploying: one process, 100 DB connections, public port only
+BASE_URL=https://<your-url> DEMO_TOKEN=<token> blinkut incident payment   # break payments for 45 s, then ask the AI why
+```
+
 ## Try the contract
 ```bash
 B=http://localhost:8080
@@ -278,6 +335,11 @@ curl -s -XPOST $B/api/checkout -H "authorization: Bearer $T" -H 'Idempotency-Key
      -H 'content-type: application/json' -d '{"reservation_id":"<id>"}'  # -> {"id":…, "status":"PENDING_PAYMENT"}
 curl -s "$B/api/orders/<order id>?include=saga" -H "authorization: Bearer $T"   # -> CONFIRMED once the signed webhook lands
 curl -s "$B/api/eval/stats?store_id=s1&product_id=p1"                        # -> oversold: 0, invariant_ok: true
+```
+To see a failure on demand, add `-H 'X-Simulate-Payment: decline'` (order `FAILED`, unit back on sale) or
+`-H 'X-Simulate-Payment: lost_webhook'` (still `CONFIRMED`, about 10 s later) to the checkout call. Each affects that order alone.
+```bash
+curl -s -XPOST $B/api/ops/ask -H 'content-type: application/json' -d '{"question":"why did checkout errors spike in the last 10 minutes?"}'
 ```
 
 ## How each requirement is met
@@ -301,6 +363,7 @@ blinkut chaos                     # G1 chaos test
 blinkut dlq depth | list <group> | replay <group> [ids...]
 blinkut replay rebuild | rewind   # rebuild the read model from the event log / rewind the consumer group
 blinkut incident [inventory|payment]   # inject a fault, then ask the copilot what happened
+blinkut verify [url]              # the judges' steps against a running stack
 blinkut mcp                       # AI ops copilot as an MCP server (stdio)
 k6 run -e BASE_URL=… loadtest/flash-sale.js
 ```
@@ -308,4 +371,5 @@ k6 run -e BASE_URL=… loadtest/flash-sale.js
 ## Configuration
 See `.env.example`. Notable: `EVAL_ENABLED` (test hooks), `PAYMENT_WEBHOOK_SECRET` (default `whsec_aiopen_r2_test`),
 `RESERVATION_TTL_SEC`, `PAYMENT_TIMEOUT_SEC`, `FLASH_ADMIT_PER_SEC`, `USER_RATE_PER_SEC`, `PER_SKU_CONCURRENCY`,
+`PAYMENT_RECHECK_MS`, `DB_MAX_CONNS` (0 = fit to the server), `REDIS_POOL`, `CLIENT_IP_HEADER`, `DEMO_TOKEN`,
 `ANTHROPIC_API_KEY` (optional), `OPS_TIMEZONE` (default Asia/Kolkata).

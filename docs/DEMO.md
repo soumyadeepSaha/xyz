@@ -1,7 +1,8 @@
 # Walkthrough script (≈10 minutes)
 
 ## 0. Boot
-`docker compose up --build` (or `make run`). Open `http://localhost:8085/dashboard`.
+`docker compose up --build` (or `make run`). Open `http://localhost:8080/dashboard`.
+On the live site, run `blinkut verify https://<your-url>` ten minutes before the judges arrive.
 
 ## 1. Zero oversell (2 min)
 ```bash
@@ -14,8 +15,9 @@ Why it holds: one conditional `UPDATE … WHERE available >= qty` + `CHECK` cons
 ## 2. Saga + idempotency (2 min)
 Reserve → checkout twice with the same `Idempotency-Key` (second response has `idempotent-replayed: true`, same id) →
 `GET /api/orders/:id?include=saga` shows `hold_reservation → create_payment → confirm_reservation`.
-Show a declined payment: `POST :8084/v1/admin/config {"declineRate":1}` (auth `Bearer sk_test_blinkut`) → order `FAILED`,
-saga shows `release_reservation`, stock back in `available`.
+Show a declined payment: send `X-Simulate-Payment: decline` with the checkout → order `FAILED`,
+saga shows `release_reservation`, stock back in `available`. Then `X-Simulate-Payment: lost_webhook`: the provider never calls back,
+and the order still becomes `CONFIRMED` in about 10 s because the recovery worker asks.
 
 ## 3. Events, replay, chaos (2 min)
 * `make chaos` (`blinkut chaos`) → `RESULT PASS: produced=… applied=… lost=0` (worker SIGKILLed mid-flow, partitions taken over, pending reclaimed).
@@ -26,9 +28,10 @@ saga shows `release_reservation`, stock back in `available`.
 ```bash
 blinkut incident            # inventory latency fault at T+60s  (or: blinkut incident payment)
 ```
+On the live site: `BASE_URL=https://<your-url> DEMO_TOKEN=<token> blinkut incident payment`.
 It prints the copilot's answer to "why did checkout errors spike at HH:MM?": the change event, first error, peak
 minute, error signatures (`upstream_failure: inventory hold timeout`, `HTTP 503 POST /internal/checkout`), the
-inventory p95 jump, actions, and correlation ids to trace (`GET :8085/trace/<id>`).
+inventory p95 jump, actions, and correlation ids to trace (`GET /api/ops/trace/<id>`).
 Same tools over MCP for Claude Desktop / Claude Code:
 ```json
 { "mcpServers": { "blinkut-ops": { "command": "blinkut", "args": ["mcp"],

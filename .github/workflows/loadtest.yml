@@ -6,7 +6,7 @@ on:
       peak_rps: { description: "reserve arrival rate at peak", default: "1500" }
   push:
     branches: [main]
-    paths: [".github/workflows/loadtest.yml", "loadtest/**"]
+    paths: [".github/workflows/loadtest.yml", "loadtest/flash-sale.js"]
 jobs:
   k6:
     runs-on: ubuntu-latest
@@ -40,6 +40,20 @@ jobs:
       - name: order outcomes after settle
         if: always()
         run: docker exec pg psql -U postgres -d blinkut -c "select status, count(*) from checkout.orders group by 1"
+      - name: server errors by service, status and reason
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import collections, glob, json
+          seen = collections.Counter()
+          for f in glob.glob('/tmp/*.log'):
+              for line in open(f, errors='ignore'):
+                  try: l = json.loads(line)
+                  except ValueError: continue
+                  if l.get('level') == 'ERROR' or int(l.get('status') or 0) >= 500:
+                      seen[' '.join(str(l.get(k, '')) for k in ('service', 'event', 'status', 'route', 'target', 'reason', 'err'))[:200]] += 1
+          for k, n in seen.most_common(15): print(n, k)
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: loadtest-results, path: "run-*.txt\nloadtest/results/*.json\n/tmp/*.log" }

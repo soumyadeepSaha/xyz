@@ -1,5 +1,7 @@
 # Architecture & design decisions
 
+All diagrams, including classes, tables and failure sequences: [DIAGRAMS.md](DIAGRAMS.md).
+
 ## 1. Topology
 
 ```mermaid
@@ -104,6 +106,11 @@ Idempotency, layer by layer:
 | inventory confirm/release retried | state-guarded transitions return `idempotent: true` |
 | event redelivered to a consumer | `processed_events (consumer, event_id)` + version guards |
 
+**When the webhook never comes.** The recovery worker runs every 2 s. It creates payments that failed to start, asks the
+provider about payments with no webhook for 8 s, and settles orders past the 45 s deadline. It steps over an order the
+provider gives no usable answer for, so one stuck order cannot hold up the rest. See diagrams 9, 10 and 16 in
+[DIAGRAMS.md](DIAGRAMS.md).
+
 ## 4. The hardest race (and how it's closed)
 
 **"Payment succeeds just as the reservation expires."** Naively: the TTL sweeper releases the units at T, someone
@@ -123,7 +130,7 @@ one unit. We close it with three rules:
 Runner-up: **the cancel-vs-succeed race at the deadline.** The timeout worker asks the provider to cancel a pending
 payment; if it settled meanwhile, cancel returns 409 with the payment status and the worker takes the success path.
 And: **the same Idempotency-Key in flight twice** (double tap) — the second request waits on the claimed key and
-replays the first's response instead of creating a second order. Both are covered by `test/e2e.test.ts`.
+replays the first's response instead of creating a second order. See `internal/e2e` for the tests.
 
 ## 5. Event backbone: why Redis Streams
 
@@ -156,13 +163,17 @@ consumer contract stay identical (see §7).
    * **Waiting room** (flash SKUs): every user gets a ticket from a per-SKU counter; a "served" cursor advances at
      `FLASH_ADMIT_PER_SEC`; ticket ≤ served → admitted, else 429 with `Retry-After = position / rate` and the position.
      FIFO-fair, O(1), stateless gateways. An idle room starts full, so normal traffic is never queued.
-3. **Circuit breaker** per downstream: when inventory fails, the gateway sheds with 429 instead of piling timeouts.
+3. **Circuit breaker** per downstream and per lane: when inventory fails, the gateway sheds with 429 instead of piling
+   timeouts. A caller that hangs up is not counted as a failure, and trouble in the webhook lane cannot refuse new checkouts.
 4. **Per-SKU bulkhead in inventory:** max N concurrent DB statements per hot row and a bounded queue; beyond → 429.
    One flash product cannot eat the connection pool that other products need.
 5. **Catalog isolation + caching:** L1 in-process (250 ms, single-flight) → Redis (invalidated by events) → read
    model; stale-if-error at the catalog and again at the gateway. The catalog never calls inventory, so a slow or dead
    inventory cannot take browsing down.
 6. **Bulkheads in checkout:** separate DB pools and HTTP connection lanes for webhook settlement vs new checkouts.
+7. **Connection budget:** at boot each process reads the server's `max_connections`, takes 70% (or `DB_MAX_CONNS`) and
+   shrinks its pools to fit, along with the per-SKU bulkhead. In a rehearsal against a 100-connection Postgres, the
+   single-process build used to fail 6,276 connection attempts during a spike; it now makes none and peaks at 60.
 
 ## 7. What breaks first at 10x (500k units, ~30k req/s at 8 PM)
 
@@ -196,7 +207,7 @@ them can produce an oversell, a double charge or a double confirm.
 * **Metrics:** Prometheus per service — RED (`http_requests_total`, `http_request_duration_seconds`) plus
   reservations by result, saga outcomes and compensations, saga step latency, upstream latency, outbox backlog and
   relay delay, consumer outcomes and end-to-end lag, bulkhead queue, shed reasons. Grafana dashboard in
-  `deploy/grafana`, live built-in dashboard at `:8085/dashboard`.
+  `deploy/grafana`, live built-in dashboard at `/dashboard` on the gateway.
 * **AI ops copilot** (`POST /api/ops/ask`, MCP server `blinkut mcp`): parses the time in the question (team time
   zone), compares the window with the previous 10 minutes, groups error log signatures, finds metric anomalies and
   "what changed" events, matches known failure patterns (provider outage, slow inventory, pool exhaustion, load spike,
