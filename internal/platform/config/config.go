@@ -28,7 +28,12 @@ type Config struct {
 	PerSKUConcurrency, PerSKUQueue       int
 	SweepInterval                        time.Duration
 	InventoryDBPool                      int32
+	CatalogDBPool, NotificationDBPool    int32
+	RedisPool                            int
+	OpsDBPool                            int32
+	DBMaxConns                           int32 // connection budget for this process; 0 = 70% of the server's max_connections
 	PaymentTimeout, RecoveryInterval     time.Duration
+	PaymentRecheck                       time.Duration // ask the provider about payments with no webhook after this long
 	CheckoutDBPool, CheckoutSettleDBPool int32
 	PaymentAPIKey                        string
 	DeclineRate, DropRate, DuplicateRate float64
@@ -42,6 +47,8 @@ type Config struct {
 	ScrapeInterval                       time.Duration
 	LogSampleRate, HTTPLogSample         float64
 	OpsTimezone, OpsToken                string
+	ClientIPHeader                       string // header set by a trusted edge proxy (e.g. CF-Connecting-IP); empty = socket address
+	DemoToken                            string // enables POST /api/eval/incident (fault injection for demos); empty = disabled
 	ShipLogs                             bool
 	SoldOutCache, CatalogL1TTL           time.Duration
 }
@@ -113,7 +120,13 @@ func Load() Config {
 		PerSKUQueue:          integer("PER_SKU_QUEUE", 400),
 		SweepInterval:        ms("SWEEP_INTERVAL_MS", 1000),
 		InventoryDBPool:      int32(integer("INVENTORY_DB_POOL", 40)),
+		RedisPool:            integer("REDIS_POOL", 256),
+		CatalogDBPool:        int32(integer("CATALOG_DB_POOL", 20)),
+		NotificationDBPool:   int32(integer("NOTIFICATION_DB_POOL", 10)),
+		OpsDBPool:            int32(integer("OPS_DB_POOL", 5)),
+		DBMaxConns:           int32(integer("DB_MAX_CONNS", 0)),
 		PaymentTimeout:       sec("PAYMENT_TIMEOUT_SEC", 45),
+		PaymentRecheck:       ms("PAYMENT_RECHECK_MS", 8000),
 		RecoveryInterval:     ms("RECOVERY_INTERVAL_MS", 2000),
 		CheckoutDBPool:       int32(integer("CHECKOUT_DB_POOL", 40)),
 		CheckoutSettleDBPool: int32(integer("CHECKOUT_SETTLE_DB_POOL", 30)),
@@ -132,12 +145,14 @@ func Load() Config {
 		MaxInFlight:          int64(integer("GATEWAY_MAX_INFLIGHT", 4000)),
 		UpstreamTimeout:      ms("UPSTREAM_TIMEOUT_MS", 3000),
 		AnthropicKey:         str("ANTHROPIC_API_KEY", ""),
-		AnthropicModel:       str("ANTHROPIC_MODEL", "claude-sonnet-5-5"),
+		AnthropicModel:       str("ANTHROPIC_MODEL", "claude-sonnet-5-6"),
 		ScrapeInterval:       ms("OPS_SCRAPE_INTERVAL_MS", 5000),
 		LogSampleRate:        num("OPS_LOG_SAMPLE_RATE", 0.05),
 		HTTPLogSample:        num("LOG_HTTP_SAMPLE", 0.02),
 		OpsTimezone:          str("OPS_TIMEZONE", "Asia/Kolkata"),
 		OpsToken:             str("OPS_TOKEN", ""),
+		ClientIPHeader:       str("CLIENT_IP_HEADER", ""),
+		DemoToken:            str("DEMO_TOKEN", ""),
 		ShipLogs:             boolean("OPS_LOG_SHIP", true),
 		SoldOutCache:         ms("SOLD_OUT_CACHE_MS", 150),
 		CatalogL1TTL:         ms("CATALOG_L1_TTL_MS", 250),

@@ -58,13 +58,16 @@ func EnableShipping(rdb *redis.Client, sampleRate float64) {
 }
 
 func (s *shipper) offer(line []byte) {
-	if s.rdb == nil {
+	s.mu.Lock()
+	on, sample := s.rdb != nil, s.sample
+	s.mu.Unlock()
+	if !on {
 		return
 	}
 	l := string(bytes.TrimSpace(line))
 	warn := strings.Contains(l, `"level":"WARN"`) || strings.Contains(l, `"level":"ERROR"`)
 	http5xx := strings.Contains(l, `"status":5`)
-	if !(warn || http5xx || strings.Contains(l, `"ship":true`) || rand.Float64() < s.sample) {
+	if !(warn || http5xx || strings.Contains(l, `"ship":true`) || rand.Float64() < sample) {
 		return
 	}
 	s.mu.Lock()

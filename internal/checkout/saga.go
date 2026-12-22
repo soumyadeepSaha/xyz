@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -159,7 +160,9 @@ type heldReservation struct {
 	PricePaise int32  `json:"price_paise"`
 }
 
-func (s *Saga) Start(ctx context.Context, userID string, reservationID uuid.UUID) (int, Order, error) {
+// Start runs the synchronous half of the saga. simulate is a demo knob ("decline", "lost_webhook") forwarded to
+// the mock payment provider for this one order; it is empty in normal operation.
+func (s *Saga) Start(ctx context.Context, userID string, reservationID uuid.UUID, simulate string) (int, Order, error) {
 	if o, err := s.q.GetOrderByReservation(ctx, checkoutdb.GetOrderByReservationParams{ReservationID: reservationID}); err == nil {
 		if o.UserID != userID {
 			return 0, o, apperr.NotFound("reservation not found")
@@ -241,17 +244,17 @@ func (s *Saga) Start(ctx context.Context, userID string, reservationID uuid.UUID
 	// provider round-trip. If this attempt fails (or the process dies), the recovery worker retries it.
 	go func(o Order) {
 		bg := context.WithoutCancel(ctx)
-		if _, err := s.InitiatePayment(bg, o); err != nil {
+		if _, err := s.InitiatePayment(bg, o, simulate); err != nil {
 			s.log.WarnContext(bg, "payment initiation failed; recovery worker will retry", "event", "payment_initiation_deferred", "order_id", o.ID, "err", err.Error())
 		}
 	}(order)
 	return 201, order, nil
 }
 
-func (s *Saga) InitiatePayment(ctx context.Context, o Order) (Order, error) {
+func (s *Saga) InitiatePayment(ctx context.Context, o Order, simulate string) (Order, error) {
 	done := s.stepTimer("create_payment")
 	defer done()
-	r, err := s.pay.do(ctx, "POST", "/v1/payments", map[string]any{"order_id": o.ID, "amount_paise": o.AmountPaise, "currency": o.Currency, "callback_url": s.cfg.URLs.PublicWebhook}, "order-"+o.ID.String())
+	r, err := s.pay.do(ctx, "POST", "/v1/payments", map[string]any{"order_id": o.ID, "amount_paise": o.AmountPaise, "currency": o.Currency, "callback_url": s.cfg.URLs.PublicWebhook, "simulate": simulate}, "order-"+o.ID.String())
 	if err != nil {
 		return o, err
 	}
@@ -459,22 +462,26 @@ func (s *Saga) inventory(ctx context.Context, op string, o Order, reason string)
 
 // ------------------------------------------------------------------ recovery worker
 
-// RecoverOnce drives stuck sagas: retries payment creation and resolves orders past their payment deadline.
+var errUnresolved = errors.New("could not resolve timed-out payment")
+
+// RecoverOnce drives stuck sagas: retries payment creation, resolves orders past their payment deadline and
+// re-checks payments whose webhook has not arrived.
 func (s *Saga) RecoverOnce(ctx context.Context) int {
 	handled := 0
 	unpaid, err := s.q.ListUnpaidOrders(ctx, checkoutdb.ListUnpaidOrdersParams{Lim: 100})
 	if err == nil {
 		for _, o := range unpaid {
-			if _, err := s.InitiatePayment(ctx, o); err == nil {
+			if _, err := s.InitiatePayment(ctx, o, ""); err == nil {
 				handled++
 			}
 		}
 	}
+	var cursor checkoutdb.LockNextTimedOutOrderParams
 	for ctx.Err() == nil {
 		found := false
 		err := store.Tx(ctx, s.settle, func(tx pgx.Tx) error {
 			q := s.q.WithTx(tx)
-			o, err := q.LockNextTimedOutOrder(ctx)
+			o, err := q.LockNextTimedOutOrder(ctx, cursor)
 			if store.IsNoRows(err) {
 				return nil
 			}
@@ -482,18 +489,67 @@ func (s *Saga) RecoverOnce(ctx context.Context) int {
 				return err
 			}
 			found = true
+			cursor = checkoutdb.LockNextTimedOutOrderParams{AfterDeadline: o.PaymentDeadline, AfterID: o.ID}
 			return s.resolveTimedOut(ctx, q, o)
 		})
 		if err != nil {
-			s.log.ErrorContext(ctx, "saga recovery step failed; will retry", "event", "saga_recovery_error", "err", err.Error())
-			break
+			s.log.ErrorContext(ctx, "saga recovery step failed; will retry", "event", "saga_recovery_error", "order_id", cursor.AfterID, "err", err.Error())
+			if errors.Is(err, errUnresolved) {
+				continue // only this order is stuck: the ones behind it must not wait for it
+			}
+			break // provider, inventory or database unreachable: stop and retry on the next pass
 		}
 		if !found {
 			break
 		}
 		handled++
 	}
-	return handled
+	return handled + s.recheckPayments(ctx)
+}
+
+// recheckPayments asks the provider about payments that have had no webhook for PaymentRecheck. A webhook that
+// is lost for good then delays an order by seconds instead of until its deadline. It reads first and locks
+// second: the order row is locked only when there is something to settle, and only acts if still PENDING_PAYMENT,
+// so it cannot race the webhook, the timeout worker or another replica.
+func (s *Saga) recheckPayments(ctx context.Context) int {
+	waiting, err := s.q.ListUnconfirmedPayments(ctx, checkoutdb.ListUnconfirmedPaymentsParams{OlderMs: s.cfg.PaymentRecheck.Milliseconds(), Lim: 50})
+	if err != nil {
+		return 0
+	}
+	settled := 0
+	for _, w := range waiting {
+		r, err := s.pay.do(ctx, "GET", "/v1/payments/"+*w.PaymentID, nil, "")
+		if err != nil {
+			return settled // provider unreachable: the next pass retries
+		}
+		var p ProviderPayment
+		if r.Status != 200 || json.Unmarshal(r.Body, &p) != nil || (p.Status != "succeeded" && p.Status != "failed") {
+			continue // still pending: keep waiting for the webhook or the deadline
+		}
+		err = store.Tx(ctx, s.settle, func(tx pgx.Tx) error {
+			q := s.q.WithTx(tx)
+			o, err := q.LockOrder(ctx, checkoutdb.LockOrderParams{ID: w.ID})
+			if err != nil || o.Status != "PENDING_PAYMENT" {
+				return err
+			}
+			if p.Status == "succeeded" {
+				_, err = s.settleSuccess(ctx, q, o, ptr(p.ID), "recheck", ptr(int32(p.AmountPaise)))
+				return err
+			}
+			reason := p.FailureReason
+			if reason == "" {
+				reason = "payment_failed"
+			}
+			_, err = s.settleFailure(ctx, q, o, reason, "FAILED", "recheck")
+			return err
+		})
+		if err != nil {
+			s.log.WarnContext(ctx, "payment recheck failed; will retry", "event", "payment_recheck_failed", "order_id", w.ID, "err", err.Error())
+			continue
+		}
+		settled++
+	}
+	return settled
 }
 
 func (s *Saga) resolveTimedOut(ctx context.Context, q *checkoutdb.Queries, o Order) error {
@@ -508,9 +564,16 @@ func (s *Saga) resolveTimedOut(ctx context.Context, q *checkoutdb.Queries, o Ord
 	if err != nil {
 		return err
 	}
+	if r.Status == 404 { // the provider has no such payment, so no money was taken
+		_, err = s.settleFailure(ctx, q, o, "payment_unknown_to_provider", "EXPIRED", "timeout_query")
+		return err
+	}
 	var p ProviderPayment
 	_ = json.Unmarshal(r.Body, &p)
 	switch p.Status {
+	case "refunded": // an earlier refund reached the provider but our commit was lost: finish it (same refund key)
+		_, err = s.refund(ctx, q, o, ptr(p.ID), "refund_recovered")
+		return err
 	case "succeeded":
 		_, err = s.settleSuccess(ctx, q, o, ptr(p.ID), "timeout_query", nil)
 		return err
@@ -535,7 +598,7 @@ func (s *Saga) resolveTimedOut(ctx context.Context, q *checkoutdb.Queries, o Ord
 		_, err = s.settleSuccess(ctx, q, o, o.PaymentID, "timeout_race", nil)
 		return err
 	}
-	return errors.New("could not resolve timed-out payment " + *o.PaymentID)
+	return fmt.Errorf("%w %s", errUnresolved, *o.PaymentID)
 }
 
 // RequestHash fingerprints a checkout request for Idempotency-Key reuse detection.

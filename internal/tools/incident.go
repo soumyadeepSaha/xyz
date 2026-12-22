@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,9 +20,12 @@ import (
 	"github.com/soumyadeepSaha/xyz/internal/platform/httpx"
 )
 
-// Incident (AI-ops demo): steady reserve+checkout traffic, then at T+60s a 45 s fault
+// Incident (AI-ops demo): steady reserve+checkout traffic, then after a warm-up a 45 s fault
 // (inventory: +2.5 s latency on hold/confirm; payment: provider outage), then asks the copilot
-// "why did checkout errors spike at HH:MM?" (time in OPS_TIMEZONE) and prints the answer.
+// "why did checkout errors spike at HH:MM?" (time in OPS_TIMEZONE) and prints the answer. It fails if the
+// copilot does not name the injected cause, so CI can use it as a test.
+//
+// With BASE_URL and DEMO_TOKEN it runs against a deployed stack using only the public gateway.
 func Incident(ctx context.Context, cfg config.Config, args []string) error {
 	kind := "inventory"
 	if len(args) > 0 && args[0] == "payment" {
@@ -83,17 +87,16 @@ func Incident(ctx context.Context, cfg config.Config, args []string) error {
 			}
 		}()
 	}
-	time.Sleep(60 * time.Second)
+	warmup := 60 * time.Second
+	if n, err := strconv.Atoi(os.Getenv("INCIDENT_WARMUP_SEC")); err == nil && n > 0 {
+		warmup = time.Duration(n) * time.Second
+	}
+	time.Sleep(warmup)
 	loc, err := time.LoadLocation(cfg.OpsTimezone)
 	if err != nil {
 		loc = time.UTC
 	}
 	hhmm := time.Now().In(loc).Format("15:04")
-	d, err := app.NewDeps(ctx, cfg)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
 	payKnobs := func(k map[string]any) {
 		b, _ := json.Marshal(k)
 		req, _ := http.NewRequestWithContext(ctx, "POST", cfg.URLs.Payment+"/v1/admin/config", bytes.NewReader(b))
@@ -103,14 +106,22 @@ func Incident(ctx context.Context, cfg config.Config, args []string) error {
 			resp.Body.Close()
 		}
 	}
-	if kind == "inventory" {
+	if cfg.DemoToken != "" {
+		if st, r := post("/api/eval/incident", map[string]any{"kind": kind}, map[string]string{"X-Demo-Token": cfg.DemoToken}); st != 200 {
+			return fmt.Errorf("incident hook refused (%d): %v", st, r)
+		}
+	} else if kind == "inventory" {
+		d, err := app.NewDeps(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		defer d.Close()
 		c := httpx.NewClient("ops-cli", d.Auth, map[string]string{"inventory": cfg.URLs.Inventory}, nil)
 		if _, err := c.Call(ctx, "inventory", "POST", "/internal/admin/chaos", map[string]any{"latency_ms": 2500, "duration_sec": 45}, httpx.CallOpts{}); err != nil {
 			return err
 		}
 	} else {
-		payKnobs(map[string]any{"outage": true})
-		time.AfterFunc(45*time.Second, func() { payKnobs(map[string]any{"outage": false}) })
+		payKnobs(map[string]any{"outage": true, "outageSec": 45})
 	}
 	say(">>> injected %s fault at %s %s", kind, hhmm, cfg.OpsTimezone)
 	time.Sleep(75 * time.Second)
@@ -121,7 +132,7 @@ func Incident(ctx context.Context, cfg config.Config, args []string) error {
 	q := "why did checkout errors spike at " + hhmm + "?"
 	say("asking copilot: %q", q)
 	b, _ := json.Marshal(map[string]string{"question": q})
-	req, _ := http.NewRequestWithContext(ctx, "POST", cfg.URLs.Ops+"/ask", bytes.NewReader(b))
+	req, _ := http.NewRequestWithContext(ctx, "POST", base+"/api/ops/ask", bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
 	if cfg.OpsToken != "" {
 		req.Header.Set("X-Ops-Token", cfg.OpsToken)
@@ -132,10 +143,16 @@ func Incident(ctx context.Context, cfg config.Config, args []string) error {
 	}
 	defer resp.Body.Close()
 	var ans struct {
-		Mode   string `json:"mode"`
-		Answer string `json:"answer"`
+		Mode     string `json:"mode"`
+		Headline string `json:"headline"`
+		Answer   string `json:"answer"`
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&ans)
 	fmt.Printf("\n===== copilot (%s) =====\n%s\n\n", ans.Mode, ans.Answer)
+	want := map[string]string{"inventory": "Inventory service slow", "payment": "Payment provider outage"}[kind]
+	if !strings.Contains(ans.Headline, want) {
+		return fmt.Errorf("copilot blamed %q, want %q", ans.Headline, want)
+	}
+	say("PASS: the copilot named the injected cause")
 	return nil
 }

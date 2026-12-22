@@ -6,6 +6,7 @@
 //	blinkut replay rebuild|rewind  rebuild the catalog read model from the event log / rewind the consumer
 //	blinkut chaos                  G1: SIGKILL a consumer mid-flow and prove 0 events lost
 //	blinkut incident [inventory|payment]  inject a fault and ask the copilot what happened
+//	blinkut verify [url]           run the judges' steps against a running stack and print PASS/FAIL
 //	blinkut migrate                apply goose migrations and exit
 package main
 
@@ -52,6 +53,8 @@ func main() {
 		err = tools.ConsumerWorker(ctx, cfg)
 	case "incident":
 		err = tools.Incident(ctx, cfg, args)
+	case "verify":
+		err = tools.Verify(ctx, cfg, args)
 	default:
 		err = fmt.Errorf("unknown command %q", cmd)
 	}
@@ -77,7 +80,7 @@ func mcp(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 	defer p.Close()
-	rdb, err := store.OpenRedis(cfg.RedisURL)
+	rdb, err := store.OpenRedis(cfg.RedisURL, 8)
 	if err != nil {
 		return err
 	}

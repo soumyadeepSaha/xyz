@@ -5,7 +5,10 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
+	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"math"
@@ -112,12 +115,15 @@ func (s *Service) routes() {
 	h("POST /api/auth/token", s.token)
 	h("POST /api/eval/setup", s.evalSetup)
 	h("GET /api/eval/stats", s.evalStats)
+	h("POST /api/eval/incident", s.evalIncident)
 	h("POST /api/ops/ask", s.opsAsk)
 	h("GET /api/ops/summary", s.opsSummary)
+	h("GET /api/ops/trace/{id}", s.opsTrace)
+	h("GET /dashboard", s.dashboard)
 	s.server.Handle("GET /api/openapi.yaml", s.openapi)
 	s.server.Handle("GET /docs", s.docs)
 	s.server.Handle("GET /{$}", func(w http.ResponseWriter, r *http.Request) error {
-		return httpx.JSON(w, 200, map[string]string{"service": "blinkut-flash-sale", "docs": "/docs", "openapi": "/api/openapi.yaml"})
+		return httpx.JSON(w, 200, map[string]string{"service": "blinkut-flash-sale", "docs": "/docs", "dashboard": "/dashboard", "openapi": "/api/openapi.yaml"})
 	})
 }
 
@@ -134,9 +140,13 @@ func (s *Service) authenticate(r *http.Request) (auth.User, error) {
 	return u, nil
 }
 
-func clientIP(r *http.Request) string {
-	if xf := r.Header.Get("X-Forwarded-For"); xf != "" {
-		return strings.TrimSpace(strings.Split(xf, ",")[0])
+// clientIP is the address used for per-IP limits. X-Forwarded-For is never trusted, because callers can put
+// anything in it; behind a proxy, CLIENT_IP_HEADER names the header that proxy always overwrites.
+func (s *Service) clientIP(r *http.Request) string {
+	if h := s.cfg.ClientIPHeader; h != "" {
+		if ip := net.ParseIP(strings.TrimSpace(r.Header.Get(h))); ip != nil {
+			return ip.String()
+		}
 	}
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
 	return host
@@ -162,6 +172,9 @@ func (s *Service) upstream(ctx context.Context, target string, res *httpx.Result
 	}
 	var ue *httpx.UpstreamError
 	if errors.As(err, &ue) {
+		if ue.Reason == "canceled" { // the client went away; nobody is waiting for this answer
+			return nil, apperr.Unavailable("client_closed_request", 1)
+		}
 		s.shed(target + "_" + ue.Reason)
 		s.log.ErrorContext(ctx, "upstream "+target+" "+ue.Reason, "event", "upstream_failure", "target", target, "reason", ue.Reason, "err", ue.Error())
 		if ue.Reason == "circuit_open" {
@@ -177,7 +190,7 @@ var created = map[int]int{201: 200} // contract: success is 200
 // ------------------------------------------------------------ catalog (public browse)
 
 func (s *Service) products(w http.ResponseWriter, r *http.Request) error {
-	if err := s.rateLimit(r.Context(), "ip:"+clientIP(r), s.cfg.IPRPS, s.cfg.IPBurst, "ip"); err != nil {
+	if err := s.rateLimit(r.Context(), "ip:"+s.clientIP(r), s.cfg.IPRPS, s.cfg.IPBurst, "ip"); err != nil {
 		return err
 	}
 	storeID := r.PathValue("storeId")
@@ -374,8 +387,15 @@ func (s *Service) checkout(w http.ResponseWriter, r *http.Request) error {
 	if len(body) == 0 {
 		body = []byte("{}")
 	}
+	hdr := map[string]string{"Idempotency-Key": key}
+	if sim := r.Header.Get("X-Simulate-Payment"); sim != "" && s.cfg.EvalEnabled {
+		if sim != "decline" && sim != "lost_webhook" {
+			return apperr.BadRequest("X-Simulate-Payment must be decline or lost_webhook")
+		}
+		hdr["X-Simulate-Payment"] = sim
+	}
 	res, err := s.call(r.Context(), "checkout", "POST", "/internal/checkout", nil,
-		httpx.CallOpts{UserID: u.ID, Timeout: 8 * time.Second, RawBody: body, Headers: map[string]string{"Idempotency-Key": key}})
+		httpx.CallOpts{UserID: u.ID, Timeout: 8 * time.Second, RawBody: body, Headers: hdr})
 	if err != nil {
 		return err
 	}
@@ -400,7 +420,7 @@ func (s *Service) order(w http.ResponseWriter, r *http.Request) error {
 
 // webhook forwards the provider's raw body + signature verbatim; checkout verifies it. Own connection lane.
 func (s *Service) webhook(w http.ResponseWriter, r *http.Request) error {
-	if err := s.rateLimit(r.Context(), "ip:"+clientIP(r)+":webhook", 2000, 4000, "webhook_ip"); err != nil {
+	if err := s.rateLimit(r.Context(), "ip:"+s.clientIP(r)+":webhook", 2000, 4000, "webhook_ip"); err != nil {
 		return err
 	}
 	sig := r.Header.Get("X-Signature")
@@ -513,7 +533,76 @@ func (s *Service) evalStats(w http.ResponseWriter, r *http.Request) error {
 	return httpx.Forward(w, res, nil)
 }
 
+// evalIncident injects a 45 s fault so the ops copilot has a real incident to explain. It affects every user, so
+// besides EVAL_ENABLED it needs the DEMO_TOKEN, and it always ends by itself.
+func (s *Service) evalIncident(w http.ResponseWriter, r *http.Request) error {
+	if !s.cfg.EvalEnabled || s.cfg.DemoToken == "" {
+		return apperr.NotFound("not found")
+	}
+	if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Demo-Token")), []byte(s.cfg.DemoToken)) != 1 {
+		return apperr.Forbidden("demo token required")
+	}
+	var in struct {
+		Kind string `json:"kind"`
+	}
+	if err := httpx.Decode(r, &in); err != nil {
+		return err
+	}
+	const seconds = 45
+	switch in.Kind {
+	case "inventory":
+		res, err := s.call(r.Context(), "inventory", "POST", "/internal/admin/chaos", map[string]any{"latency_ms": 2500, "duration_sec": seconds}, httpx.CallOpts{})
+		if err != nil {
+			return err
+		}
+		if res.Status != 200 {
+			return httpx.Forward(w, res, nil)
+		}
+	case "payment":
+		b, _ := json.Marshal(map[string]any{"outage": true, "outageSec": seconds})
+		req, err := http.NewRequestWithContext(r.Context(), "POST", s.cfg.URLs.Payment+"/v1/admin/config", bytes.NewReader(b))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+s.cfg.PaymentAPIKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+		if err != nil {
+			return apperr.Unavailable("payment_unavailable", 1)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 {
+			return apperr.Unavailable("payment_unavailable", 1)
+		}
+	default:
+		return apperr.BadRequest("kind must be payment or inventory")
+	}
+	return httpx.JSON(w, 200, map[string]any{"kind": in.Kind, "duration_sec": seconds, "started_at": time.Now().UTC().Format(time.RFC3339)})
+}
+
 // ------------------------------------------------------------ ops copilot (proxied)
+
+func (s *Service) dashboard(w http.ResponseWriter, r *http.Request) error {
+	res, err := s.call(r.Context(), "ops-copilot", "GET", "/dashboard", nil, httpx.CallOpts{})
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(res.Status)
+	_, err = w.Write(res.Body)
+	return err
+}
+
+func (s *Service) opsTrace(w http.ResponseWriter, r *http.Request) error {
+	if err := s.opsGuard(r); err != nil {
+		return err
+	}
+	res, err := s.call(r.Context(), "ops-copilot", "GET", "/internal/trace/"+url.PathEscape(r.PathValue("id")), nil, httpx.CallOpts{})
+	if err != nil {
+		return err
+	}
+	return httpx.Forward(w, res, nil)
+}
 
 func (s *Service) opsGuard(r *http.Request) error {
 	if t := s.cfg.OpsToken; t != "" && r.Header.Get("X-Ops-Token") != t && r.URL.Query().Get("token") != t {
@@ -524,6 +613,10 @@ func (s *Service) opsGuard(r *http.Request) error {
 
 func (s *Service) opsAsk(w http.ResponseWriter, r *http.Request) error {
 	if err := s.opsGuard(r); err != nil {
+		return err
+	}
+	// Each question scans the logs (and may call an LLM), so it has its own small per-IP allowance.
+	if err := s.rateLimit(r.Context(), "ip:"+s.clientIP(r)+":ask", 0.5, 10, "ask_ip"); err != nil {
 		return err
 	}
 	res, err := s.call(r.Context(), "ops-copilot", "POST", "/internal/ask", nil, httpx.CallOpts{RawBody: httpx.Body(r), Timeout: 60 * time.Second})

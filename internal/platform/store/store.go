@@ -61,14 +61,14 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
-// OpenRedis parses REDIS_URL.
-func OpenRedis(url string) (*redis.Client, error) {
+// OpenRedis parses REDIS_URL. poolSize must stay under the server's client limit (small hosted plans cap it).
+func OpenRedis(url string, poolSize int) (*redis.Client, error) {
 	opt, err := redis.ParseURL(url)
 	if err != nil {
 		return nil, err
 	}
-	opt.PoolSize = 256
-	opt.MinIdleConns = 8
+	opt.PoolSize = poolSize
+	opt.MinIdleConns = min(8, poolSize)
 	return redis.NewClient(opt), nil
 }
 

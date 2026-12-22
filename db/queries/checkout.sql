@@ -59,10 +59,20 @@ SELECT * FROM checkout.orders
  ORDER BY created_at
  LIMIT @lim::int;
 
+-- name: ListUnconfirmedPayments :many
+-- Payments started a while ago with no webhook yet: ask the provider instead of waiting for the deadline.
+SELECT * FROM checkout.orders
+ WHERE status = 'PENDING_PAYMENT' AND payment_id IS NOT NULL
+   AND created_at < now() - (interval '1 millisecond' * @older_ms::bigint) AND payment_deadline > now()
+ ORDER BY payment_deadline
+ LIMIT @lim::int;
+
 -- name: LockNextTimedOutOrder :one
+-- The (deadline, id) cursor lets a pass step over an order it could not resolve instead of blocking on it.
 SELECT * FROM checkout.orders
  WHERE status = 'PENDING_PAYMENT' AND payment_deadline < now()
- ORDER BY payment_deadline
+   AND (payment_deadline, id) > (@after_deadline::timestamptz, @after_id::uuid)
+ ORDER BY payment_deadline, id
  LIMIT 1
  FOR UPDATE SKIP LOCKED;
 

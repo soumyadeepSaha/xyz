@@ -1,5 +1,7 @@
 # One-click public deployment on Render (Blueprint): one container running every service (SERVICE=all),
 # managed Postgres and Redis-compatible Key Value. Dashboard -> New -> Blueprint -> pick this repo.
+# The plans below are paid; check Render's current prices before you click deploy. After it is live, run
+#   blinkut verify https://<your-url>
 services:
   - type: web
     name: blinkut-flash-sale
@@ -11,9 +13,21 @@ services:
       - { key: EVAL_ENABLED, value: "true" }
       - { key: PAYMENT_WEBHOOK_SECRET, value: whsec_aiopen_r2_test }
       - { key: OPS_TIMEZONE, value: Asia/Kolkata }
+      # Sized for one small instance: DB pools fit themselves to the server's max_connections (100 on this plan);
+      # Redis stays under the plan's 250 clients; the waiting room admits what one instance can check out.
+      - { key: REDIS_POOL, value: "200" }
+      - { key: FLASH_ADMIT_PER_SEC, value: "100" }
+      # Payments still fail sometimes, but rarely enough not to look like a bug. To see a failure on demand, send
+      # X-Simulate-Payment: decline (or lost_webhook) with POST /api/checkout.
+      - { key: PAYMENT_DECLINE_RATE, value: "0.02" }
+      # Render sits behind Cloudflare, which overwrites this header; X-Forwarded-For can be forged by callers.
+      - { key: CLIENT_IP_HEADER, value: CF-Connecting-IP }
+      # Password for POST /api/eval/incident (AI ops demo). Read it in the dashboard; keep it to yourself.
+      - { key: DEMO_TOKEN, generateValue: true }
       - { key: JWT_SECRET, generateValue: true }
       - { key: INTERNAL_JWT_SECRET, generateValue: true }
-      - { key: ANTHROPIC_API_KEY, sync: false }
+      # ANTHROPIC_API_KEY is left out on purpose: /api/ops/ask is public, so a key here lets anyone spend it.
+      # The copilot answers with its rules engine without one.
       - key: DATABASE_URL
         fromDatabase: { name: blinkut-db, property: connectionString }
       - key: REDIS_URL

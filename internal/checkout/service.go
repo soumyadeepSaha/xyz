@@ -170,7 +170,7 @@ func (s *Service) checkout(w http.ResponseWriter, r *http.Request) error {
 	}
 	s.idem("new")
 
-	status, order, err := s.saga.Start(ctx, userID, rid)
+	status, order, err := s.saga.Start(ctx, userID, rid, r.Header.Get("X-Simulate-Payment"))
 	if err != nil {
 		var ae *apperr.Error
 		if errors.As(err, &ae) && ae.Status >= 400 && ae.Status < 500 && ae.Status != 429 {

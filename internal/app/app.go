@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -38,7 +39,7 @@ type Deps struct {
 }
 
 func NewDeps(ctx context.Context, cfg config.Config) (*Deps, error) {
-	rdb, err := store.OpenRedis(cfg.RedisURL)
+	rdb, err := store.OpenRedis(cfg.RedisURL, cfg.RedisPool)
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +82,7 @@ func Build(ctx context.Context, d *Deps, names []string) ([]runner, error) {
 			}
 			out = append(out, inventory.New(d.Cfg, p, d.Redis, d.Auth))
 		case "catalog":
-			p, err := d.Pool(ctx, "catalog", 20)
+			p, err := d.Pool(ctx, "catalog", d.Cfg.CatalogDBPool)
 			if err != nil {
 				return nil, err
 			}
@@ -97,13 +98,13 @@ func Build(ctx context.Context, d *Deps, names []string) ([]runner, error) {
 			}
 			out = append(out, checkout.New(d.Cfg, p, sp, d.Redis, d.Auth))
 		case "notification":
-			p, err := d.Pool(ctx, "notification", 10)
+			p, err := d.Pool(ctx, "notification", d.Cfg.NotificationDBPool)
 			if err != nil {
 				return nil, err
 			}
 			out = append(out, notification.New(d.Cfg, p, d.Redis, d.Auth))
 		case "ops-copilot":
-			p, err := d.Pool(ctx, "ops", 5)
+			p, err := d.Pool(ctx, "ops", d.Cfg.OpsDBPool)
 			if err != nil {
 				return nil, err
 			}
@@ -135,6 +136,61 @@ func Names(service string) []string {
 	return out
 }
 
+// prepareDB applies migrations on a short-lived pool and reports the server's max_connections.
+func prepareDB(ctx context.Context, url string) (int32, error) {
+	p, err := store.OpenPool(ctx, url, "migrate", 2)
+	if err != nil {
+		return 0, err
+	}
+	defer p.Close()
+	if err := store.Migrate(ctx, p); err != nil {
+		return 0, err
+	}
+	var v string
+	if err := p.QueryRow(ctx, "SHOW max_connections").Scan(&v); err != nil {
+		return 0, err
+	}
+	n, err := strconv.ParseInt(v, 10, 32)
+	return int32(n), err
+}
+
+// FitPools shrinks the pools of the services running in this process, in proportion, so together they never
+// ask for more than budget connections. Without it SERVICE=all wants 145 connections, more than a small hosted
+// Postgres allows (typically 100), and a spike fails with "too many clients". The per-SKU bulkhead shrinks with
+// the inventory pool so one hot SKU still cannot take every inventory connection. It returns the new total.
+func FitPools(cfg config.Config, names []string, budget int32) (config.Config, int32) {
+	var pools []*int32
+	for _, n := range names {
+		switch n {
+		case "inventory":
+			pools = append(pools, &cfg.InventoryDBPool)
+		case "catalog":
+			pools = append(pools, &cfg.CatalogDBPool)
+		case "checkout":
+			pools = append(pools, &cfg.CheckoutDBPool, &cfg.CheckoutSettleDBPool)
+		case "notification":
+			pools = append(pools, &cfg.NotificationDBPool)
+		case "ops-copilot":
+			pools = append(pools, &cfg.OpsDBPool)
+		}
+	}
+	sum := func() (t int32) {
+		for _, p := range pools {
+			t += *p
+		}
+		return t
+	}
+	want := sum()
+	if budget <= 0 || want <= budget {
+		return cfg, want
+	}
+	for _, p := range pools {
+		*p = max(2, *p*budget/want)
+	}
+	cfg.PerSKUConcurrency = min(cfg.PerSKUConcurrency, max(1, int(cfg.InventoryDBPool)*3/5))
+	return cfg, sum()
+}
+
 // Serve migrates, builds and runs services until ctx is cancelled.
 func Serve(ctx context.Context, cfg config.Config, service string) error {
 	log := logx.New("main")
@@ -146,14 +202,18 @@ func Serve(ctx context.Context, cfg config.Config, service string) error {
 	if cfg.ShipLogs {
 		logx.EnableShipping(d.Redis, cfg.LogSampleRate)
 	}
-	mp, err := d.Pool(ctx, "migrate", 2)
+	names := Names(service)
+	serverMax, err := prepareDB(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return err
 	}
-	if err := store.Migrate(ctx, mp); err != nil {
-		return err
+	budget := cfg.DBMaxConns
+	if budget <= 0 {
+		budget = serverMax * 7 / 10
 	}
-	names := Names(service)
+	var total int32
+	d.Cfg, total = FitPools(cfg, names, budget)
+	log.Info("database connection budget", "event", "db_pools_sized", "server_max", serverMax, "budget", budget, "pools_total", total)
 	svcs, err := Build(ctx, d, names)
 	if err != nil {
 		return err

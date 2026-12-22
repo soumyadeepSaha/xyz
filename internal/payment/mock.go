@@ -38,6 +38,7 @@ type Payment struct {
 	Outcome       string `json:"outcome"`
 	FailureReason string `json:"failure_reason,omitempty"`
 	CallbackURL   string `json:"callback_url"`
+	Simulate      string `json:"simulate,omitempty"` // "decline" | "lost_webhook": like a real provider's test cards
 	CreatedAt     string `json:"created_at"`
 	CorrelationID string `json:"correlation_id,omitempty"`
 }
@@ -161,6 +162,7 @@ func (p *Mock) create(w http.ResponseWriter, r *http.Request) error {
 		AmountPaise *int   `json:"amount_paise"`
 		Currency    string `json:"currency"`
 		CallbackURL string `json:"callback_url"`
+		Simulate    string `json:"simulate"`
 	}
 	if err := httpx.Decode(r, &in); err != nil {
 		return err
@@ -178,14 +180,14 @@ func (p *Mock) create(w http.ResponseWriter, r *http.Request) error {
 	k := p.knobs
 	p.mu.Unlock()
 	x := &Payment{ID: newID("pay_"), OrderID: in.OrderID, AmountPaise: *in.AmountPaise, Currency: in.Currency, Status: "pending",
-		Outcome: "succeeded", CallbackURL: in.CallbackURL, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), CorrelationID: reqctx.CorrelationID(ctx)}
+		Outcome: "succeeded", CallbackURL: in.CallbackURL, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), CorrelationID: reqctx.CorrelationID(ctx), Simulate: in.Simulate}
 	if x.Currency == "" {
 		x.Currency = "INR"
 	}
 	if x.CallbackURL == "" {
 		x.CallbackURL = p.cfg.URLs.PublicWebhook
 	}
-	if rand.Float64() < k.DeclineRate || x.AmountPaise <= 0 {
+	if (rand.Float64() < k.DeclineRate && x.Simulate == "") || x.Simulate == "decline" || x.AmountPaise <= 0 {
 		x.Outcome, x.FailureReason = "failed", "card_declined"
 	}
 	// SET NX: two concurrent creates with the same key => exactly one payment.
@@ -291,6 +293,17 @@ func (p *Mock) configure(w http.ResponseWriter, r *http.Request) error {
 		p.knobs = next
 	}
 	k := p.knobs
+	if err == nil && k.Outage && in["outageSec"] != nil { // self-ending outage, so a demo cannot leave the provider down
+		var secs float64
+		if json.Unmarshal(in["outageSec"], &secs) == nil && secs > 0 {
+			time.AfterFunc(time.Duration(secs*float64(time.Second)), func() {
+				p.mu.Lock()
+				p.knobs.Outage = false
+				p.mu.Unlock()
+				p.log.Warn("payment provider recovered", "event", "payment_provider_recovered", "ship", true)
+			})
+		}
+	}
 	p.mu.Unlock()
 	if err != nil {
 		return apperr.BadRequest("invalid knobs")
@@ -341,6 +354,10 @@ func (p *Mock) deliver(ctx context.Context, d delivery) {
 			x.Status = x.Outcome
 			_ = p.save(ctx, x)
 		}
+	}
+	if x.Simulate == "lost_webhook" { // settled at the provider, but the merchant is never told
+		delivered.WithLabelValues(d.Type, "lost").Inc()
+		return
 	}
 	p.mu.Lock()
 	k := p.knobs

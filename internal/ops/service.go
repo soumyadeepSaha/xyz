@@ -54,6 +54,11 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, a *auth.Autho
 	h := s.server.Handle
 	h("POST /internal/ask", s.ask)
 	h("GET /internal/summary", s.summary)
+	h("GET /internal/trace/{id}", s.trace)
+	// Same public paths as the gateway, so the dashboard works on either port.
+	h("POST /api/ops/ask", s.guarded(s.ask), httpx.Public())
+	h("GET /api/ops/summary", s.guarded(s.summary), httpx.Public())
+	h("GET /api/ops/trace/{id}", s.guarded(s.trace), httpx.Public())
 	h("POST /ask", s.guarded(s.ask), httpx.Public())
 	h("GET /summary", s.guarded(s.summary), httpx.Public())
 	h("GET /trace/{id}", s.guarded(s.trace), httpx.Public())

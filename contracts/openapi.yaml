@@ -130,7 +130,9 @@ paths:
         Requires `Idempotency-Key`. Same key + same body replays the original response (`idempotent-replayed: true`);
         same key + different body → 422; one order per reservation regardless of key. Returns immediately with
         `PENDING_PAYMENT`; the order becomes `CONFIRMED` when the signed payment webhook arrives (poll GET /api/orders/{id}).
-      parameters: [{ name: Idempotency-Key, in: header, required: true, schema: { type: string, maxLength: 200 } }]
+      parameters:
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, maxLength: 200 } }
+        - { name: X-Simulate-Payment, in: header, required: false, description: "Test hook (EVAL_ENABLED only), affects this order alone: `decline` = the card is refused, `lost_webhook` = the payment succeeds but its webhook never arrives", schema: { type: string, enum: [decline, lost_webhook] } }
       requestBody:
         required: true
         content: { application/json: { schema: { type: object, required: [reservation_id], properties: { reservation_id: { type: string, format: uuid } } } } }
@@ -193,6 +195,17 @@ paths:
         - { name: store_id, in: query, required: true, schema: { type: string } }
         - { name: product_id, in: query, required: true, schema: { type: string } }
       responses: { '200': { description: '{ total, available, reserved, sold, confirmed_qty, oversold, invariant_ok }' } }
+  /api/eval/incident:
+    post:
+      summary: Demo hook — break a dependency for 45 s so the ops copilot has an incident to explain
+      description: Needs EVAL_ENABLED=true and the DEMO_TOKEN set on the server; 404 when either is missing. Ends by itself.
+      security: []
+      parameters: [{ name: X-Demo-Token, in: header, required: true, schema: { type: string } }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [kind], properties: { kind: { type: string, enum: [payment, inventory] } } } } } }
+      responses:
+        '200': { description: Fault injected }
+        '403': { description: Wrong or missing demo token }
+        '404': { description: Demo hook disabled }
   /api/auth/token:
     post:
       summary: Demo login (EVAL_ENABLED or DEMO_LOGIN only)

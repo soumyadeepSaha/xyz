@@ -30,7 +30,8 @@ func TestMain(m *testing.M) {
 		"PORT_PAYMENT": "18084", "PORT_OPS": "18085", "PORT_NOTIFICATION": "18086",
 		"PAYMENT_TIMEOUT_SEC": "3", "RECOVERY_INTERVAL_MS": "300", "PAYMENT_DECLINE_RATE": "0", "PAYMENT_DROP_RATE": "0.3",
 		"PAYMENT_DUPLICATE_RATE": "0.5", "PAYMENT_MIN_DELAY_MS": "50", "PAYMENT_MAX_DELAY_MS": "300",
-		"USER_RATE_PER_SEC": "1000", "USER_BURST": "1000", "PARTITION_LEASE_MS": "2000", "LOG_LEVEL": "warn", "OPS_LOG_SHIP": "false",
+		"USER_RATE_PER_SEC": "1000", "USER_BURST": "1000", "PARTITION_LEASE_MS": "2000", "LOG_LEVEL": "warn", "OPS_SCRAPE_INTERVAL_MS": "500",
+		"PAYMENT_RECHECK_MS": "500", "DEMO_TOKEN": "demo-secret",
 		"DATABASE_URL": testutil.DatabaseURL(), "REDIS_URL": testutil.RedisURL(),
 	}
 	for k, v := range env {
@@ -43,7 +44,7 @@ func TestMain(m *testing.M) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		done <- app.Serve(ctx, config.Load(), "payment-mock,inventory,catalog,checkout,notification,gateway")
+		done <- app.Serve(ctx, config.Load(), "all")
 	}()
 	for i := 0; i < 100; i++ {
 		if r, err := http.Get(base + "/health"); err == nil && r.StatusCode == 200 {

@@ -24,7 +24,7 @@ import (
 
 // DLQ: blinkut dlq list <group> | replay <group> [ids...] | depth
 func DLQ(ctx context.Context, cfg config.Config, args []string) error {
-	rdb, err := store.OpenRedis(cfg.RedisURL)
+	rdb, err := store.OpenRedis(cfg.RedisURL, 64)
 	if err != nil {
 		return err
 	}
@@ -84,7 +84,7 @@ func Replay(ctx context.Context, cfg config.Config, args []string) error {
 func ConsumerWorker(ctx context.Context, cfg config.Config) error {
 	group, run := os.Getenv("GROUP"), os.Getenv("RUN")
 	slow, _ := time.ParseDuration(os.Getenv("SLOW") + "ms")
-	rdb, err := store.OpenRedis(cfg.RedisURL)
+	rdb, err := store.OpenRedis(cfg.RedisURL, 64)
 	if err != nil {
 		return err
 	}

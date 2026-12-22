@@ -289,6 +289,56 @@ func (q *Queries) ListSagaSteps(ctx context.Context, arg ListSagaStepsParams) ([
 	return items, nil
 }
 
+const listUnconfirmedPayments = `-- name: ListUnconfirmedPayments :many
+SELECT id, user_id, reservation_id, store_id, product_id, qty, amount_paise, currency, status, payment_id, failure_reason, payment_deadline, version, created_at, updated_at FROM checkout.orders
+ WHERE status = 'PENDING_PAYMENT' AND payment_id IS NOT NULL
+   AND created_at < now() - (interval '1 millisecond' * $1::bigint) AND payment_deadline > now()
+ ORDER BY payment_deadline
+ LIMIT $2::int
+`
+
+type ListUnconfirmedPaymentsParams struct {
+	OlderMs int64 `json:"older_ms"`
+	Lim     int32 `json:"lim"`
+}
+
+// Payments started a while ago with no webhook yet: ask the provider instead of waiting for the deadline.
+func (q *Queries) ListUnconfirmedPayments(ctx context.Context, arg ListUnconfirmedPaymentsParams) ([]CheckoutOrder, error) {
+	rows, err := q.db.Query(ctx, listUnconfirmedPayments, arg.OlderMs, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []CheckoutOrder
+	for rows.Next() {
+		var i CheckoutOrder
+		if err := rows.Scan(
+			&i.ID,
+			&i.UserID,
+			&i.ReservationID,
+			&i.StoreID,
+			&i.ProductID,
+			&i.Qty,
+			&i.AmountPaise,
+			&i.Currency,
+			&i.Status,
+			&i.PaymentID,
+			&i.FailureReason,
+			&i.PaymentDeadline,
+			&i.Version,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listUnpaidOrders = `-- name: ListUnpaidOrders :many
 SELECT id, user_id, reservation_id, store_id, product_id, qty, amount_paise, currency, status, payment_id, failure_reason, payment_deadline, version, created_at, updated_at FROM checkout.orders
  WHERE status = 'PENDING_PAYMENT' AND payment_id IS NULL
@@ -340,13 +390,20 @@ func (q *Queries) ListUnpaidOrders(ctx context.Context, arg ListUnpaidOrdersPara
 const lockNextTimedOutOrder = `-- name: LockNextTimedOutOrder :one
 SELECT id, user_id, reservation_id, store_id, product_id, qty, amount_paise, currency, status, payment_id, failure_reason, payment_deadline, version, created_at, updated_at FROM checkout.orders
  WHERE status = 'PENDING_PAYMENT' AND payment_deadline < now()
- ORDER BY payment_deadline
+   AND (payment_deadline, id) > ($1::timestamptz, $2::uuid)
+ ORDER BY payment_deadline, id
  LIMIT 1
  FOR UPDATE SKIP LOCKED
 `
 
-func (q *Queries) LockNextTimedOutOrder(ctx context.Context) (CheckoutOrder, error) {
-	row := q.db.QueryRow(ctx, lockNextTimedOutOrder)
+type LockNextTimedOutOrderParams struct {
+	AfterDeadline time.Time `json:"after_deadline"`
+	AfterID       uuid.UUID `json:"after_id"`
+}
+
+// The (deadline, id) cursor lets a pass step over an order it could not resolve instead of blocking on it.
+func (q *Queries) LockNextTimedOutOrder(ctx context.Context, arg LockNextTimedOutOrderParams) (CheckoutOrder, error) {
+	row := q.db.QueryRow(ctx, lockNextTimedOutOrder, arg.AfterDeadline, arg.AfterID)
 	var i CheckoutOrder
 	err := row.Scan(
 		&i.ID,

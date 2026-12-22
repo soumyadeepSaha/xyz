@@ -89,7 +89,7 @@ func Pool(t testing.TB, size int32) *pgxpool.Pool {
 
 func Redis(t testing.TB) *redis.Client {
 	t.Helper()
-	r, err := store.OpenRedis(RedisURL())
+	r, err := store.OpenRedis(RedisURL(), 64)
 	if err != nil {
 		t.Fatalf("redis: %v", err)
 	}

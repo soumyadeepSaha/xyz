@@ -68,7 +68,7 @@ func (b *Breaker) Failure() bool {
 // UpstreamError is a transport-level failure talking to another service.
 type UpstreamError struct {
 	Target string
-	Reason string // timeout | circuit_open | connect | upstream_5xx
+	Reason string // timeout | circuit_open | connect | canceled | upstream_5xx
 	Err    error
 }
 
@@ -146,7 +146,12 @@ func (c *Client) Call(ctx context.Context, target, method, path string, body any
 	if !ok {
 		return nil, fmt.Errorf("unknown target %q", target)
 	}
-	br := c.Breaker(target)
+	// Each lane has its own breaker as well as its own sockets: trouble settling webhooks must not refuse new checkouts.
+	brKey := target
+	if o.Lane != "" {
+		brKey += ":" + o.Lane
+	}
+	br := c.Breaker(brKey)
 	if br.Open() {
 		return nil, &UpstreamError{Target: target, Reason: "circuit_open", Err: errors.New("circuit open")}
 	}
@@ -186,6 +191,12 @@ func (c *Client) Call(ctx context.Context, target, method, path string, body any
 	}
 	start := time.Now()
 	resp, err := c.httpClient(target, o.Lane).Do(req)
+	if err != nil && ctx.Err() != nil {
+		// Our caller hung up (or its own deadline passed). That says nothing about the target's health, so it
+		// must not open the breaker for everyone else.
+		c.observe(target, "canceled", start)
+		return nil, &UpstreamError{Target: target, Reason: "canceled", Err: err}
+	}
 	if err != nil {
 		c.observe(target, "error", start)
 		if br.Failure() && c.Log != nil {
@@ -200,6 +211,10 @@ func (c *Client) Call(ctx context.Context, target, method, path string, body any
 	defer resp.Body.Close()
 	var buf bytes.Buffer
 	if _, err := buf.ReadFrom(resp.Body); err != nil {
+		if ctx.Err() != nil {
+			c.observe(target, "canceled", start)
+			return nil, &UpstreamError{Target: target, Reason: "canceled", Err: err}
+		}
 		c.observe(target, "error", start)
 		br.Failure()
 		return nil, &UpstreamError{Target: target, Reason: "timeout", Err: err}
