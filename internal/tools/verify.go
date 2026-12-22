@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -157,10 +158,16 @@ func (v *verifier) run(secret string) {
 	docs, spec, dash := v.call("GET", "/docs", nil, nil), v.call("GET", "/api/openapi.yaml", nil, nil), v.call("GET", "/dashboard", nil, nil)
 	v.check(docs.status == 200 && spec.status == 200 && dash.status == 200, "docs, OpenAPI and dashboard are public", "HTTP %d / %d / %d", docs.status, spec.status, dash.status)
 
+	page := v.call("GET", "/", nil, map[string]string{"Accept": "text/html"})
+	v.check(page.status == 200 && strings.Contains(string(page.raw), "Start the sale"), "front page opens in a browser", "HTTP %d", page.status)
+
 	toks := v.seed(store, product, stock, buyers, nil)
 	if !v.check(len(toks) == buyers, "POST /api/eval/setup", "%d users", len(toks)) {
 		return
 	}
+	named := v.call("POST", "/api/eval/setup", map[string]any{"store_id": store, "product_id": "named", "stock": 1, "users": []string{"asha", "ravi"}}, nil)
+	list, _ := named.body["users"].([]any)
+	v.check(named.status == 200 && len(list) == 2, "setup also accepts a list of user ids", "%d users", len(list))
 	noAuth := v.call("POST", "/api/cart/reserve", map[string]any{"store_id": store, "product_id": product, "qty": 1}, nil)
 	v.check(noAuth.status == 401, "reserve without a token is refused", "HTTP %d", noAuth.status)
 
@@ -220,7 +227,7 @@ func (v *verifier) run(secret string) {
 		}()
 	}
 	wg.Wait()
-	v.check(statuses["CONFIRMED"] >= 4 && statuses["CONFIRMED"]+statuses["FAILED"] == 6, "orders become CONFIRMED (a few may decline)", "%v, slowest %.1fs", statuses, slowest.Seconds())
+	v.check(statuses["CONFIRMED"] == 6, "every paid order becomes CONFIRMED", "%v, slowest %.1fs", statuses, slowest.Seconds())
 
 	sim := func(w hold, kind string) (string, time.Duration) {
 		o := v.call("POST", "/api/checkout", map[string]any{"reservation_id": w.rid}, auth(w.tok, "Idempotency-Key", uuid.NewString(), "X-Simulate-Payment", kind))
@@ -242,6 +249,11 @@ func (v *verifier) run(secret string) {
 	good := v.call("POST", "/api/payments/webhook", evt, map[string]string{"X-Signature": webhook.Sign(secret, evt, time.Now())})
 	again := v.call("POST", "/api/payments/webhook", evt, map[string]string{"X-Signature": webhook.Sign(secret, evt, time.Now())})
 	v.check(good.status == 200 && again.status == 200 && again.body["outcome"] == "duplicate", "signed webhook works, its repeat is ignored", "%v then %v", good.body["outcome"], again.body["outcome"])
+
+	o = v.call("POST", "/api/checkout", map[string]any{"reservation_id": won[9].rid}, auth(won[9].tok, "Idempotency-Key", uuid.NewString(), "X-Simulate-Payment", "lost_webhook"))
+	foreign, _ := json.Marshal(map[string]any{"event": "payment.captured", "eventId": "evt_" + uuid.NewString(), "orderId": o.body["id"]})
+	other := v.call("POST", "/api/payments/webhook", foreign, map[string]string{"X-Signature": webhook.Sign(secret, foreign, time.Now())})
+	v.check(other.status == 200 && other.body["outcome"] == "confirmed", "a webhook in another provider's format works", "%v", other.body["outcome"])
 
 	// Read model catches up with the source of truth.
 	fresh := false
@@ -268,9 +280,34 @@ func (v *verifier) run(secret string) {
 	rs := v.call("GET", "/api/stores/"+store+"/restock-suggestions", nil, auth(toks[0]))
 	v.check(rs.status == 200 && strings.Contains(string(rs.raw), product), "bonus: restock suggestions", "HTTP %d", rs.status)
 
+	services := v.follow()
+	v.check(len(services) == 6, "one order can be followed through 6 services", "%v", services)
 	ask := v.call("POST", "/api/ops/ask", map[string]any{"question": "why did checkout errors spike in the last 10 minutes?"}, nil)
 	ans, _ := ask.body["answer"].(string)
 	v.check(ask.status == 200 && ans != "", "AI ops copilot answers", "mode %v", ask.body["mode"])
 	inc := v.call("POST", "/api/eval/incident", map[string]any{"kind": "payment"}, nil)
 	v.check(inc.status == 403 || inc.status == 404, "strangers cannot trigger an incident", "HTTP %d", inc.status)
+}
+
+// follow buys one unit under a correlation id that asks for full logging and returns the services that logged it.
+func (v *verifier) follow() []string {
+	store, id := "verify-"+uuid.NewString()[:8], "trace-"+uuid.NewString()
+	toks := v.seed(store, "one", 1, 1, nil)
+	if len(toks) == 0 {
+		return nil
+	}
+	r := v.call("POST", "/api/cart/reserve", map[string]any{"store_id": store, "product_id": "one", "qty": 1}, auth(toks[0], "X-Correlation-Id", id))
+	v.call("POST", "/api/checkout", map[string]any{"reservation_id": r.body["reservation_id"]}, auth(toks[0], "Idempotency-Key", uuid.NewString(), "X-Correlation-Id", id))
+	var seen []string
+	for end := time.Now().Add(20 * time.Second); len(seen) < 6 && time.Now().Before(end); time.Sleep(1500 * time.Millisecond) {
+		seen = nil
+		lines, _ := v.call("GET", "/api/ops/trace/"+id, nil, nil).body["lines"].([]any)
+		for _, l := range lines {
+			m, _ := l.(map[string]any)
+			if s, _ := m["service"].(string); s != "" && !slices.Contains(seen, s) {
+				seen = append(seen, s)
+			}
+		}
+	}
+	return seen
 }
