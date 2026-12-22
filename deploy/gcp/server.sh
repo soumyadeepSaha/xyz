@@ -46,7 +46,12 @@ POSTGRES_PASSWORD=${db:-$(new_secret)}
 END
 mv .env.new .env
 
-docker compose up -d --build --remove-orphans
+docker compose build
+for try in 1 2 3; do # a port can still be held for a moment by something that is just stopping
+  docker compose up -d --remove-orphans && break
+  [ "$try" -lt 3 ] || { echo "The containers do not start. Who has the web ports:"; ss -ltnup '( sport = :80 or sport = :443 )'; false; }
+  sleep 10
+done
 docker image prune -f >/dev/null
 
 echo "waiting for the services"

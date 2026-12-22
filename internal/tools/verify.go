@@ -156,7 +156,7 @@ func (v *verifier) run(secret string) {
 		time.Sleep(time.Second)
 		h = v.call("GET", "/ready", nil, nil)
 	}
-	if !v.check(h.status == 200, "all services are up", "HTTP %d %s", h.status, h.raw) {
+	if !v.check(h.status == 200, "all services are up", "HTTP %d %s", h.status, strings.TrimSpace(string(h.raw))) {
 		return
 	}
 	docs, spec, dash := v.call("GET", "/docs", nil, nil), v.call("GET", "/api/openapi.yaml", nil, nil), v.call("GET", "/dashboard", nil, nil)
