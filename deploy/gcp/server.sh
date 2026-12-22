@@ -51,10 +51,10 @@ docker image prune -f >/dev/null
 
 echo "waiting for the services"
 for _ in $(seq 90); do
-  curl -fsS -m 3 http://127.0.0.1/health >/dev/null 2>&1 && break
+  curl -fsS -m 3 http://127.0.0.1/ready >/dev/null 2>&1 && break
   sleep 2
 done
-curl -fsS -m 3 http://127.0.0.1/health
+curl -fsS -m 3 http://127.0.0.1/ready
 site="https://$host"
 if [ "${VERIFY:-yes}" = yes ]; then
   echo "waiting for the certificate"

@@ -28,7 +28,7 @@ jobs:
           go build -o bin/blinkut ./cmd/blinkut
           ./bin/blinkut migrate
           for s in payment-mock inventory catalog checkout notification ops-copilot gateway; do SERVICE=$s nohup ./bin/blinkut > /tmp/$s.log 2>&1 & done
-          for i in $(seq 1 30); do curl -sf localhost:8080/health && break; sleep 1; done
+          for i in $(seq 1 30); do curl -sf localhost:8080/ready && break; sleep 1; done
           curl -sSL https://github.com/grafana/k6/releases/download/v0.54.0/k6-v0.54.0-linux-amd64.tar.gz | tar xz
           nproc; free -g
       - name: "small — what the judges re-run"

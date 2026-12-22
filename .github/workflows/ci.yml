@@ -106,7 +106,7 @@ jobs:
         run: |
           sudo docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt /usr/local/share/ca-certificates/caddy.crt
           sudo update-ca-certificates
-          curl -fsS https://localhost/health
+          curl -fsS https://localhost/ready
       - name: only the web ports are open
         run: |
           ip="$(hostname -I | cut -d' ' -f1)"

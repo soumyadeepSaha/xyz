@@ -127,6 +127,7 @@ func (s *Service) routes() {
 	h("GET /dashboard", s.dashboard)
 	s.server.Handle("GET /api/openapi.yaml", s.openapi)
 	s.server.Handle("GET /docs", s.docs)
+	s.server.Handle("GET /ready", s.ready, httpx.NoTelemetry())
 	s.server.Handle("GET /{$}", s.home)
 	s.server.Handle("GET /assets/{file}", s.asset)
 }

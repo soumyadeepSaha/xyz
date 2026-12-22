@@ -25,7 +25,7 @@ else
   trap 'kill "$pid" 2>/dev/null || true' EXIT
   logs() { :; }
 fi
-for _ in $(seq 60); do curl -sf "$BASE_URL/health" >/dev/null && break; sleep 0.5; done
+for _ in $(seq 60); do curl -sf "$BASE_URL/ready" >/dev/null && break; sleep 0.5; done
 
 echo "== the judges' steps"
 ./bin/blinkut verify "$BASE_URL"

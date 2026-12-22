@@ -151,8 +151,12 @@ func (v *verifier) run(secret string) {
 	const stock, buyers = 50, 300
 	store, product := "verify-"+uuid.NewString()[:8], "laddu-box"
 
-	h := v.call("GET", "/health", nil, nil)
-	if !v.check(h.status == 200, "service is up", "HTTP %d", h.status) {
+	h := v.call("GET", "/ready", nil, nil)
+	for end := time.Now().Add(time.Minute); h.status != 200 && time.Now().Before(end) && v.ctx.Err() == nil; { // just deployed?
+		time.Sleep(time.Second)
+		h = v.call("GET", "/ready", nil, nil)
+	}
+	if !v.check(h.status == 200, "all services are up", "HTTP %d %s", h.status, h.raw) {
 		return
 	}
 	docs, spec, dash := v.call("GET", "/docs", nil, nil), v.call("GET", "/api/openapi.yaml", nil, nil), v.call("GET", "/dashboard", nil, nil)
