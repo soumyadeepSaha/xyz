@@ -68,6 +68,7 @@ func New(cfg config.Config, rdb *redis.Client, a *auth.Authority) *Service {
 			"inventory": cfg.URLs.Inventory, "checkout": cfg.URLs.Checkout, "catalog": cfg.URLs.Catalog, "ops-copilot": cfg.URLs.Ops,
 		}, log),
 		lastCatalog: map[string]*httpx.Result{}, flashCache: map[string]flashEntry{},
+		page: renderPage(cfg),
 	}
 	s.client.Upstream = m.Histogram("upstream_request_seconds", "Service-to-service call latency (client side)", nil, "target", "code_class")
 	s.server.LogSample = cfg.HTTPLogSample
@@ -126,9 +127,8 @@ func (s *Service) routes() {
 	h("GET /dashboard", s.dashboard)
 	s.server.Handle("GET /api/openapi.yaml", s.openapi)
 	s.server.Handle("GET /docs", s.docs)
-	s.server.Handle("GET /{$}", func(w http.ResponseWriter, r *http.Request) error {
-		return httpx.JSON(w, 200, map[string]string{"service": "blinkut-flash-sale", "docs": "/docs", "dashboard": "/dashboard", "openapi": "/api/openapi.yaml"})
-	})
+	s.server.Handle("GET /{$}", s.home)
+	s.server.Handle("GET /assets/{file}", s.asset)
 }
 
 func (s *Service) authenticate(r *http.Request) (auth.User, error) {

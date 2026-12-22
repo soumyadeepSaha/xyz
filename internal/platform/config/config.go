@@ -52,6 +52,7 @@ type Config struct {
 	LogSampleRate, HTTPLogSample         float64
 	OpsTimezone, OpsToken                string
 	ClientIPHeader                       string // header set by a trusted edge proxy (e.g. CF-Connecting-IP); empty = socket address
+	RepoURL                              string // linked from the front page
 	DemoToken                            string // enables POST /api/eval/incident (fault injection for demos); empty = disabled
 	ShipLogs                             bool
 	SoldOutCache, CatalogL1TTL           time.Duration
@@ -162,6 +163,7 @@ func Load() Config {
 		OpsToken:             str("OPS_TOKEN", ""),
 		ClientIPHeader:       str("CLIENT_IP_HEADER", ""),
 		DemoToken:            str("DEMO_TOKEN", ""),
+		RepoURL:              str("REPO_URL", "https://github.com/soumyadeepSaha/xyz"),
 		ShipLogs:             boolean("OPS_LOG_SHIP", true),
 		SoldOutCache:         ms("SOLD_OUT_CACHE_MS", 150),
 		CatalogL1TTL:         ms("CATALOG_L1_TTL_MS", 250),
