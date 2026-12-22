@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [".github/workflows/loadtest.yml", "loadtest/flash-sale.js"]
+    paths: [".github/workflows/loadtest.yml", "loadtest/flash-sale.js", "internal/**", "db/**"]
 jobs:
   k6:
     runs-on: ubuntu-latest

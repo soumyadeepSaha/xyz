@@ -61,7 +61,7 @@ flowchart TB
 
 Seven services plus the broker, each with its own Postgres schema. Postgres decides every sale; Redis carries
 events, limits and cache. The full reasoning (consistency model, hardest race, broker choice, what breaks first at 10x)
-is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Life of an order
 
@@ -254,7 +254,7 @@ change that preceded it, and answers with evidence.
 | More detail | |
 |---|---|
 | Every diagram | [docs/DIAGRAMS.md](docs/DIAGRAMS.md) |
-| Architecture, consistency model, hardest race, broker choice, 10x analysis | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| Architecture, consistency model, hardest race, broker choice, 10x analysis | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | Event schemas | [docs/EVENTS.md](docs/EVENTS.md) · [contracts/events](contracts/events) |
 | API (OpenAPI 3.1) | [contracts/openapi.yaml](contracts/openapi.yaml) · Swagger UI at `/docs` |
 | Load test evidence | [loadtest/results/RESULTS.md](loadtest/results/RESULTS.md) · reproducible in CI (`.github/workflows/loadtest.yml`) |

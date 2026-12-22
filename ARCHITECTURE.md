@@ -1,6 +1,6 @@
 # Architecture & design decisions
 
-All diagrams, including classes, tables and failure sequences: [DIAGRAMS.md](DIAGRAMS.md).
+All diagrams, including classes, tables and failure sequences: [docs/DIAGRAMS.md](docs/DIAGRAMS.md).
 
 ## 1. Topology
 
@@ -109,7 +109,7 @@ Idempotency, layer by layer:
 **When the webhook never comes.** The recovery worker runs every 2 s. It creates payments that failed to start, asks the
 provider about payments with no webhook for 8 s, and settles orders past the 45 s deadline. It steps over an order the
 provider gives no usable answer for, so one stuck order cannot hold up the rest. See diagrams 9, 10 and 16 in
-[DIAGRAMS.md](DIAGRAMS.md).
+[docs/DIAGRAMS.md](docs/DIAGRAMS.md).
 
 ## 4. The hardest race (and how it's closed)
 

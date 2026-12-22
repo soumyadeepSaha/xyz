@@ -65,7 +65,7 @@ oversell_count               0
 This run is deliberately past the knee: about 210 complete orders/s **on a single (store, product) row**, where every
 reserve, confirm and release takes that row's lock. Reserve p95 rises to about 2.3 s, close to the per-SKU bulkhead's
 2 s wait, and the overflow gets `429` + `Retry-After`. This is the "what breaks first at 10x" bottleneck in
-docs/ARCHITECTURE.md §7, with its fix: split the SKU's stock into buckets. Afterwards every order was CONFIRMED or
+ARCHITECTURE.md §7, with its fix: split the SKU's stock into buckets. Afterwards every order was CONFIRMED or
 FAILED, none left PENDING_PAYMENT.
 
 ## How much runs vary
