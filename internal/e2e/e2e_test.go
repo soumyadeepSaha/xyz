@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -154,7 +155,16 @@ func TestZeroOversellThroughGateway(t *testing.T) {
 		wg.Add(1)
 		go func(u user) {
 			defer wg.Done()
-			r := do(t, "POST", "/api/cart/reserve", map[string]any{"store_id": st, "product_id": "p", "qty": 1}, bearer(u))
+			// Like the app: when told to try again in a moment, do so.
+			var r resp
+			for end := time.Now().Add(30 * time.Second); ; {
+				r = do(t, "POST", "/api/cart/reserve", map[string]any{"store_id": st, "product_id": "p", "qty": 1}, bearer(u))
+				wait, _ := strconv.Atoi(r.Header.Get("Retry-After"))
+				if r.Status != 429 || wait == 0 || time.Now().After(end) {
+					break
+				}
+				time.Sleep(time.Duration(wait) * time.Second)
+			}
 			mu.Lock()
 			codes[r.Status]++
 			mu.Unlock()
