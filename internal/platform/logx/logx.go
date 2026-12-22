@@ -21,6 +21,10 @@ import (
 
 const OpsLogStream = "ops:logs"
 
+// FollowedStream holds the lines of one followed request (reqctx.TracePrefix) on their own for an hour, so reading
+// them back stays quick however full the shared log is.
+func FollowedStream(correlationID string) string { return "ops:followed:" + correlationID }
+
 type ctxHandler struct{ slog.Handler }
 
 func (h ctxHandler) Handle(ctx context.Context, r slog.Record) error {
@@ -106,6 +110,10 @@ func (s *shipper) flush() {
 	pipe := rdb.Pipeline()
 	for _, l := range lines {
 		pipe.XAdd(ctx, &redis.XAddArgs{Stream: OpsLogStream, MaxLen: maxLen, Approx: true, Values: map[string]any{"l": l}})
+		if id := correlationID(l); strings.HasPrefix(id, reqctx.TracePrefix) {
+			pipe.XAdd(ctx, &redis.XAddArgs{Stream: FollowedStream(id), MaxLen: 300, Values: map[string]any{"l": l}})
+			pipe.Expire(ctx, FollowedStream(id), time.Hour)
+		}
 	}
 	_, _ = pipe.Exec(ctx)
 }

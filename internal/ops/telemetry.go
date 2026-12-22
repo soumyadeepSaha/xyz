@@ -22,6 +22,7 @@ import (
 	"github.com/soumyadeepSaha/xyz/internal/ops/opsdb"
 	"github.com/soumyadeepSaha/xyz/internal/platform/events"
 	"github.com/soumyadeepSaha/xyz/internal/platform/logx"
+	"github.com/soumyadeepSaha/xyz/internal/platform/reqctx"
 )
 
 // ------------------------------------------------------------------ prometheus text parsing
@@ -294,15 +295,20 @@ func LogsInWindow(ctx context.Context, rdb *redis.Client, w Window, max int64) (
 	if err != nil {
 		return nil, err
 	}
-	out := make([]LogLine, 0, len(msgs))
+	return parseLines(msgs, ""), nil
+}
+
+// parseLines reads log lines out of stream messages. Lines that don't contain the text are skipped unparsed.
+func parseLines(msgs []redis.XMessage, containing string) []LogLine {
+	out := make([]LogLine, 0, 64)
 	for _, m := range msgs {
 		s, _ := m.Values["l"].(string)
 		var l LogLine
-		if json.Unmarshal([]byte(s), &l) == nil {
+		if strings.Contains(s, containing) && json.Unmarshal([]byte(s), &l) == nil {
 			out = append(out, l)
 		}
 	}
-	return out, nil
+	return out
 }
 
 // ChangeEvents are operational changes ("what changed?"): config flips, fault injection, deploys.
@@ -447,12 +453,19 @@ func contains(xs []string, s string) bool {
 }
 
 func Trace(ctx context.Context, rdb *redis.Client, correlationID string) ([]LogLine, error) {
-	lines, err := LogsInWindow(ctx, rdb, Window{time.Now().Add(-6 * time.Hour), time.Now()}, 300_000)
+	var msgs []redis.XMessage
+	var err error
+	if strings.HasPrefix(correlationID, reqctx.TracePrefix) {
+		msgs, err = rdb.XRange(ctx, logx.FollowedStream(correlationID), "-", "+").Result()
+	} else {
+		// Any other id shares the big log: look through its newest lines only, so the answer comes in time.
+		msgs, err = rdb.XRevRangeN(ctx, logx.OpsLogStream, "+", "-", 50_000).Result()
+	}
 	if err != nil {
 		return nil, err
 	}
-	var out []LogLine
-	for _, l := range lines {
+	out := []LogLine{}
+	for _, l := range parseLines(msgs, correlationID) {
 		if l.S("correlation_id") == correlationID {
 			out = append(out, l)
 		}
