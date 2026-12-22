@@ -200,7 +200,7 @@ func Serve(ctx context.Context, cfg config.Config, service string) error {
 	}
 	defer d.Close()
 	if cfg.ShipLogs {
-		logx.EnableShipping(d.Redis, cfg.LogSampleRate)
+		logx.EnableShipping(d.Redis, cfg.LogSampleRate, cfg.OpsLogMaxLen)
 	}
 	names := Names(service)
 	serverMax, err := prepareDB(ctx, cfg.DatabaseURL)

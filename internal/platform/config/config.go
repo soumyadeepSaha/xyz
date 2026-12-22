@@ -21,7 +21,9 @@ type Config struct {
 	Ports                                Ports
 	URLs                                 URLs
 	Partitions                           int
-	StreamMaxLen                         int64
+	StreamKeep                           time.Duration // confirmed events stay in Redis this long
+	StreamMaxBehind                      int64         // relays pause while a consumer group is this far behind
+	OpsLogMaxLen                         int64         // log lines kept in Redis for the ops copilot
 	MaxDeliveries                        int
 	LeaseTTL                             time.Duration
 	ReservationTTL, HoldGrace            time.Duration
@@ -111,7 +113,9 @@ func Load() Config {
 			PublicWebhook: str("PUBLIC_WEBHOOK_URL", local(p.Gateway)+"/api/payments/webhook"),
 		},
 		Partitions:           integer("EVENT_PARTITIONS", 16),
-		StreamMaxLen:         int64(integer("STREAM_MAXLEN", 500_000)),
+		StreamKeep:           sec("STREAM_KEEP_SEC", 60),
+		StreamMaxBehind:      int64(integer("STREAM_MAX_BEHIND", 100_000)),
+		OpsLogMaxLen:         int64(integer("OPS_LOG_MAXLEN", 100_000)),
 		MaxDeliveries:        integer("CONSUMER_MAX_DELIVERIES", 5),
 		LeaseTTL:             ms("PARTITION_LEASE_MS", 5000),
 		ReservationTTL:       sec("RESERVATION_TTL_SEC", 120),

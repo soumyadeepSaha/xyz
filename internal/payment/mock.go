@@ -138,9 +138,13 @@ func (p *Mock) load(ctx context.Context, id string) (*Payment, error) {
 	return &x, json.Unmarshal(b, &x)
 }
 
+// remember is how long the provider keeps a payment: far longer than an order can stay open (minutes), short
+// enough that finished payments do not pile up in Redis.
+const remember = 24 * time.Hour
+
 func (p *Mock) save(ctx context.Context, x *Payment) error {
 	b, _ := json.Marshal(x)
-	return p.rdb.Set(ctx, "pay:"+x.ID, b, 7*24*time.Hour).Err()
+	return p.rdb.Set(ctx, "pay:"+x.ID, b, remember).Err()
 }
 
 func (p *Mock) schedule(ctx context.Context, d delivery, after time.Duration) {
@@ -192,7 +196,7 @@ func (p *Mock) create(w http.ResponseWriter, r *http.Request) error {
 		x.Outcome, x.FailureReason = "failed", "card_declined"
 	}
 	// SET NX: two concurrent creates with the same key => exactly one payment.
-	won, err := p.rdb.SetNX(ctx, "pay:idem:"+key, x.ID, 7*24*time.Hour).Result()
+	won, err := p.rdb.SetNX(ctx, "pay:idem:"+key, x.ID, remember).Result()
 	if err != nil {
 		return err
 	}

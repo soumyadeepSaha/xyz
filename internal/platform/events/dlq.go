@@ -35,7 +35,7 @@ func ListDLQ(ctx context.Context, rdb *redis.Client, group string, count int64) 
 
 // ReplayDLQ re-appends dead-lettered events to their original partition stream (all, or only ids).
 // Other groups on that stream see the event again; their idempotency makes that a no-op.
-func ReplayDLQ(ctx context.Context, rdb *redis.Client, group string, ids []string, maxLen int64) (int, error) {
+func ReplayDLQ(ctx context.Context, rdb *redis.Client, group string, ids []string) (int, error) {
 	entries, err := ListDLQ(ctx, rdb, group, 10_000)
 	if err != nil {
 		return 0, err
@@ -54,7 +54,7 @@ func ReplayDLQ(ctx context.Context, rdb *redis.Client, group string, ids []strin
 		if json.Unmarshal(e.Event, &asString) == nil {
 			raw = asString
 		}
-		if err := rdb.XAdd(ctx, &redis.XAddArgs{Stream: e.Stream, MaxLen: maxLen, Approx: true, Values: map[string]any{"e": raw}}).Err(); err != nil {
+		if err := rdb.XAdd(ctx, &redis.XAddArgs{Stream: e.Stream, Values: map[string]any{"e": raw}}).Err(); err != nil {
 			return n, err
 		}
 		rdb.XDel(ctx, DLQName(group), e.DLQID)

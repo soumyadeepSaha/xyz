@@ -208,10 +208,22 @@ func (c *Consumer) reclaimPending(ctx context.Context, stream string, handle fun
 	}
 }
 
+// toDLQ parks a message that keeps failing. It is acked only once it is safely parked; while the queue cannot take
+// it (Redis full or away) this partition waits, so the message is neither lost nor overtaken.
 func (c *Consumer) toDLQ(ctx context.Context, stream, id, raw, reason string, e *Envelope) {
-	_ = c.Redis.XAdd(ctx, &redis.XAddArgs{Stream: DLQName(c.Group), Values: map[string]any{
-		"e": raw, "stream": stream, "msg_id": id, "error": reason, "failed_at": time.Now().UTC().Format(time.RFC3339Nano),
-	}}).Err()
+	for {
+		err := c.Redis.XAdd(ctx, &redis.XAddArgs{Stream: DLQName(c.Group), Values: map[string]any{
+			"e": raw, "stream": stream, "msg_id": id, "error": reason, "failed_at": time.Now().UTC().Format(time.RFC3339Nano),
+		}}).Err()
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			return // shutting down: still pending, the next owner retries it
+		}
+		c.Log.ErrorContext(ctx, "dead-letter queue unavailable, retrying", "event", "consumer_dlq_unavailable", "group", c.Group, "stream", stream, "err", err.Error())
+		sleep(ctx, time.Second)
+	}
 	_ = c.Redis.XAck(ctx, stream, c.Group, id).Err()
 	typ, eid := "", ""
 	if e != nil {

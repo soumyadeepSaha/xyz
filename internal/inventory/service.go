@@ -50,7 +50,7 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, a *auth.Autho
 		cfg: cfg, repo: NewRepo(pool), log: log, m: m,
 		bulk:   bulkhead.New(cfg.PerSKUConcurrency, cfg.PerSKUQueue, 2*time.Second),
 		server: httpx.NewServer("inventory", log, m, a, true),
-		relay:  &events.Relay{Pool: pool, Redis: rdb, Schema: "inventory", Partitions: cfg.Partitions, MaxLen: cfg.StreamMaxLen, Log: log, Metrics: m},
+		relay:  &events.Relay{Pool: pool, Redis: rdb, Schema: "inventory", Partitions: cfg.Partitions, Keep: cfg.StreamKeep, MaxBehind: cfg.StreamMaxBehind, Log: log, Metrics: m},
 	}
 	s.server.LogSample = cfg.HTTPLogSample
 	s.routes()

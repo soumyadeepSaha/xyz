@@ -41,7 +41,7 @@ func DLQ(ctx context.Context, cfg config.Config, args []string) error {
 		}
 		fmt.Printf("%d entries in dlq:%s\n", len(rows), args[1])
 	case len(args) >= 2 && args[0] == "replay":
-		n, err := events.ReplayDLQ(ctx, rdb, args[1], args[2:], cfg.StreamMaxLen)
+		n, err := events.ReplayDLQ(ctx, rdb, args[1], args[2:])
 		if err != nil {
 			return err
 		}
@@ -136,7 +136,7 @@ func Chaos(ctx context.Context, cfg config.Config) error {
 	}
 	rctx, stopRelay := context.WithCancel(ctx)
 	defer stopRelay()
-	go (&events.Relay{Pool: pool, Redis: rdb, Schema: "inventory", Partitions: cfg.Partitions, MaxLen: cfg.StreamMaxLen, Log: logx.New("chaos"), Metrics: metrics.New("chaos")}).Run(rctx)
+	go (&events.Relay{Pool: pool, Redis: rdb, Schema: "inventory", Partitions: cfg.Partitions, Keep: cfg.StreamKeep, MaxBehind: cfg.StreamMaxBehind, Log: logx.New("chaos"), Metrics: metrics.New("chaos")}).Run(rctx)
 	repo := inventory.NewRepo(pool)
 	if _, err := repo.Seed(ctx, inventory.SeedInput{StoreID: storeID, ProductID: product, Stock: 400, PricePaise: 100, Name: "Chaos lamp", IsFlash: true}); err != nil {
 		return err

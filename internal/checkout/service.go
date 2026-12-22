@@ -52,7 +52,7 @@ func New(cfg config.Config, pool, settle *pgxpool.Pool, rdb *redis.Client, a *au
 	s := &Service{
 		cfg: cfg, saga: NewSaga(cfg, pool, settle, inv, pay, log, m), q: checkoutdb.New(pool), log: log, m: m,
 		server: httpx.NewServer("checkout", log, m, a, true),
-		relay:  &events.Relay{Pool: pool, Redis: rdb, Schema: "checkout", Partitions: cfg.Partitions, MaxLen: cfg.StreamMaxLen, Log: log, Metrics: m},
+		relay:  &events.Relay{Pool: pool, Redis: rdb, Schema: "checkout", Partitions: cfg.Partitions, Keep: cfg.StreamKeep, MaxBehind: cfg.StreamMaxBehind, Log: log, Metrics: m},
 	}
 	s.server.LogSample = cfg.HTTPLogSample
 	s.server.Handle("POST /internal/checkout", s.checkout)

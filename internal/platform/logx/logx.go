@@ -40,14 +40,16 @@ type shipper struct {
 	buf    []string
 	rdb    *redis.Client
 	sample float64
+	maxLen int64
 }
 
 var ship = &shipper{sample: 0.05}
 
 // EnableShipping turns on log shipping to Redis (called once at startup).
-func EnableShipping(rdb *redis.Client, sampleRate float64) {
+// Redis keeps the newest maxLen lines (about 40 MB per 100,000).
+func EnableShipping(rdb *redis.Client, sampleRate float64, maxLen int64) {
 	ship.mu.Lock()
-	ship.rdb, ship.sample = rdb, sampleRate
+	ship.rdb, ship.sample, ship.maxLen = rdb, sampleRate, maxLen
 	ship.mu.Unlock()
 	go func() {
 		t := time.NewTicker(500 * time.Millisecond)
@@ -83,7 +85,7 @@ func (s *shipper) flush() {
 	s.mu.Lock()
 	lines := s.buf
 	s.buf = nil
-	rdb := s.rdb
+	rdb, maxLen := s.rdb, s.maxLen
 	s.mu.Unlock()
 	if len(lines) == 0 || rdb == nil {
 		return
@@ -92,7 +94,7 @@ func (s *shipper) flush() {
 	defer cancel()
 	pipe := rdb.Pipeline()
 	for _, l := range lines {
-		pipe.XAdd(ctx, &redis.XAddArgs{Stream: OpsLogStream, MaxLen: 300_000, Approx: true, Values: map[string]any{"l": l}})
+		pipe.XAdd(ctx, &redis.XAddArgs{Stream: OpsLogStream, MaxLen: maxLen, Approx: true, Values: map[string]any{"l": l}})
 	}
 	_, _ = pipe.Exec(ctx)
 }
