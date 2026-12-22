@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -87,6 +89,8 @@ type CallOpts struct {
 	Timeout time.Duration
 	Headers map[string]string
 	RawBody []byte
+	// Once: never send this request a second time, not even when the copy that got it died before answering.
+	Once bool
 	// Lane isolates connection pools: e.g. slow payment webhooks use their own sockets so they
 	// can never exhaust the connections new checkouts need (bulkhead).
 	Lane string
@@ -132,7 +136,7 @@ func (c *Client) httpClient(target, lane string) *http.Client {
 			conns = 128
 		}
 		hc = &http.Client{Transport: &http.Transport{
-			DialContext:  (&net.Dialer{Timeout: 2 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			DialContext:  dialAny,
 			MaxIdleConns: conns, MaxIdleConnsPerHost: conns, MaxConnsPerHost: conns,
 			IdleConnTimeout: 30 * time.Second,
 		}}
@@ -175,22 +179,44 @@ func (c *Client) Call(ctx context.Context, target, method, path string, body any
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(cctx, method, base+path, bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Internal-Token", tok)
 	cid := reqctx.CorrelationID(ctx)
 	if cid == "" {
 		cid = uuid.NewString()
 	}
-	req.Header.Set("X-Correlation-Id", cid)
-	for k, v := range o.Headers {
-		req.Header.Set(k, v)
+	send := func() (*Result, error) {
+		req, err := http.NewRequestWithContext(cctx, method, base+path, bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Internal-Token", tok)
+		req.Header.Set("X-Correlation-Id", cid)
+		for k, v := range o.Headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := c.httpClient(target, o.Lane).Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, err
+		}
+		return &Result{Status: resp.StatusCode, Body: b, Header: resp.Header}, nil
 	}
 	start := time.Now()
-	resp, err := c.httpClient(target, o.Lane).Do(req)
+	res, err := send()
+	if err != nil && connectionBroke(err) && !o.Once && cctx.Err() == nil {
+		// The copy we were talking to died. Every internal call can safely be repeated (orders, keys and event ids
+		// make repeats harmless), so ask another copy before anybody notices.
+		select {
+		case <-cctx.Done():
+		case <-time.After(20 * time.Millisecond):
+		}
+		c.observe(target, "retried", start)
+		res, err = send()
+	}
 	if err != nil && ctx.Err() != nil {
 		// Our caller hung up (or its own deadline passed). That says nothing about the target's health, so it
 		// must not open the breaker for everyone else.
@@ -208,26 +234,47 @@ func (c *Client) Call(ctx context.Context, target, method, path string, body any
 		}
 		return nil, &UpstreamError{Target: target, Reason: reason, Err: err}
 	}
-	defer resp.Body.Close()
-	var buf bytes.Buffer
-	if _, err := buf.ReadFrom(resp.Body); err != nil {
-		if ctx.Err() != nil {
-			c.observe(target, "canceled", start)
-			return nil, &UpstreamError{Target: target, Reason: "canceled", Err: err}
-		}
-		c.observe(target, "error", start)
-		br.Failure()
-		return nil, &UpstreamError{Target: target, Reason: "timeout", Err: err}
-	}
-	c.observe(target, fmt.Sprintf("%dxx", resp.StatusCode/100), start)
-	if resp.StatusCode >= 500 {
+	c.observe(target, fmt.Sprintf("%dxx", res.Status/100), start)
+	if res.Status >= 500 {
 		if br.Failure() && c.Log != nil {
 			c.Log.ErrorContext(ctx, "circuit opened", "event", "circuit_open", "target", target)
 		}
 	} else {
 		br.Success()
 	}
-	return &Result{Status: resp.StatusCode, Body: buf.Bytes(), Header: resp.Header}, nil
+	return res, nil
+}
+
+// dialAny tries each address of a service for a moment. When a copy has just died, its address can still be listed;
+// with a single long timeout that dead address would use up all the time and the healthy copy would never be asked.
+// The last address gets all the time the request has left: with nobody else to ask, giving up early gains nothing.
+func dialAny(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := net.DefaultResolver.LookupHost(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	d := net.Dialer{Timeout: 400 * time.Millisecond, KeepAlive: 30 * time.Second}
+	for i, ip := range ips {
+		if i == len(ips)-1 {
+			d.Timeout = 0
+		}
+		var conn net.Conn
+		if conn, err = d.DialContext(ctx, network, net.JoinHostPort(ip, port)); err == nil {
+			return conn, nil
+		}
+	}
+	return nil, err
+}
+
+// connectionBroke: the other side vanished, as opposed to being slow.
+func connectionBroke(err error) bool {
+	var op *net.OpError
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		errors.As(err, &op) && op.Op == "dial"
 }
 
 func (c *Client) observe(target, class string, start time.Time) {

@@ -364,10 +364,12 @@ func (s *Service) reserve(w http.ResponseWriter, r *http.Request) error {
 		s.shed("inventory_circuit_open")
 		return apperr.TooMany(2, "shedding_load").WithDetails(map[string]any{"upstream": "inventory"})
 	}
-	hdr := map[string]string{}
-	if k := r.Header.Get("Idempotency-Key"); k != "" {
-		hdr["Idempotency-Key"] = k
+	// With a key the call can be repeated if the inventory copy dies before it answers, without taking a second unit.
+	key := r.Header.Get("Idempotency-Key")
+	if key == "" {
+		key = "auto-" + uuid.NewString()
 	}
+	hdr := map[string]string{"Idempotency-Key": key}
 	res, err := s.call(ctx, "inventory", "POST", "/internal/reservations",
 		map[string]any{"store_id": storeID, "product_id": productID, "qty": qty}, httpx.CallOpts{UserID: u.ID, Headers: hdr})
 	if err != nil {
@@ -387,7 +389,7 @@ func (s *Service) reserveNearest(w http.ResponseWriter, r *http.Request) error {
 	if err := s.rateLimit(r.Context(), "user:"+u.ID+":reserve", s.cfg.UserRPS, s.cfg.UserBurst, "user"); err != nil {
 		return err
 	}
-	res, err := s.call(r.Context(), "inventory", "POST", "/internal/reservations/nearest", nil, httpx.CallOpts{UserID: u.ID, RawBody: httpx.Body(r)})
+	res, err := s.call(r.Context(), "inventory", "POST", "/internal/reservations/nearest", nil, httpx.CallOpts{UserID: u.ID, RawBody: httpx.Body(r), Once: true})
 	if err != nil {
 		return err
 	}

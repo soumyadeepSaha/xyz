@@ -5,11 +5,11 @@ WITH s AS (
   UPDATE inventory.stock
      SET available = available - @qty::int, reserved = reserved + @qty::int, version = version + 1, updated_at = now()
    WHERE store_id = @store_id::text AND product_id = @product_id::text AND available >= @qty::int
-   RETURNING store_id, product_id, total, available, reserved, sold, version, price_paise
+   RETURNING store_id, product_id, total, available, reserved, sold, version, price_paise, round
 ), r AS (
-  INSERT INTO inventory.reservations (id, store_id, product_id, user_id, qty, status, expires_at, idempotency_key)
+  INSERT INTO inventory.reservations (id, store_id, product_id, user_id, qty, status, expires_at, idempotency_key, round)
   SELECT @reservation_id::uuid, s.store_id, s.product_id, @user_id::text, @qty::int, 'ACTIVE',
-         now() + (interval '1 millisecond' * @ttl_ms::bigint), sqlc.narg(idempotency_key)::text
+         now() + (interval '1 millisecond' * @ttl_ms::bigint), sqlc.narg(idempotency_key)::text, s.round
     FROM s
   RETURNING id, expires_at
 ), o AS (
@@ -97,8 +97,14 @@ INSERT INTO inventory.stock (store_id, product_id, total, available, reserved, s
 VALUES (@store_id, @product_id, @stock::int, @stock::int, 0, 0, 1, @price_paise, @is_flash)
 ON CONFLICT (store_id, product_id) DO UPDATE
    SET total = EXCLUDED.total, available = EXCLUDED.total, reserved = 0, sold = 0, version = inventory.stock.version + 1,
+       round = inventory.stock.round + 1,
        price_paise = EXCLUDED.price_paise, is_flash = EXCLUDED.is_flash, updated_at = now()
 RETURNING *;
+
+-- name: ReleaseEarlierRounds :exec
+-- Reservations that slipped in between releasing the open ones and locking the stock row for the new round.
+UPDATE inventory.reservations SET status = 'RELEASED', updated_at = now()
+ WHERE store_id = @store_id AND product_id = @product_id AND status IN ('ACTIVE','HELD') AND round < @round::int;
 
 -- name: InsertOutbox :exec
 INSERT INTO inventory.outbox (event_id, topic, partition_key, envelope) VALUES (@event_id, @topic, @partition_key, @envelope);
@@ -109,7 +115,7 @@ SELECT s.total, s.available, s.reserved, s.sold, s.version,
        COALESCE(SUM(r.qty) FILTER (WHERE r.status = 'CONFIRMED'), 0)::int        AS confirmed_qty,
        (COUNT(r.id) FILTER (WHERE r.status = 'CONFIRMED'))::int                  AS confirmed_reservations
   FROM inventory.stock s
-  LEFT JOIN inventory.reservations r ON r.store_id = s.store_id AND r.product_id = s.product_id
+  LEFT JOIN inventory.reservations r ON r.store_id = s.store_id AND r.product_id = s.product_id AND r.round = s.round
  WHERE s.store_id = @store_id AND s.product_id = @product_id
  GROUP BY s.store_id, s.product_id;
 

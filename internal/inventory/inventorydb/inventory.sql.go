@@ -19,7 +19,7 @@ SELECT s.total, s.available, s.reserved, s.sold, s.version,
        COALESCE(SUM(r.qty) FILTER (WHERE r.status = 'CONFIRMED'), 0)::int        AS confirmed_qty,
        (COUNT(r.id) FILTER (WHERE r.status = 'CONFIRMED'))::int                  AS confirmed_reservations
   FROM inventory.stock s
-  LEFT JOIN inventory.reservations r ON r.store_id = s.store_id AND r.product_id = s.product_id
+  LEFT JOIN inventory.reservations r ON r.store_id = s.store_id AND r.product_id = s.product_id AND r.round = s.round
  WHERE s.store_id = $1 AND s.product_id = $2
  GROUP BY s.store_id, s.product_id
 `
@@ -106,7 +106,7 @@ func (q *Queries) EventsAfter(ctx context.Context, arg EventsAfterParams) ([]Eve
 }
 
 const getReservation = `-- name: GetReservation :one
-SELECT id, store_id, product_id, user_id, qty, status, order_id, idempotency_key, expires_at, created_at, updated_at FROM inventory.reservations WHERE id = $1
+SELECT id, store_id, product_id, user_id, qty, status, order_id, idempotency_key, expires_at, created_at, updated_at, round FROM inventory.reservations WHERE id = $1
 `
 
 type GetReservationParams struct {
@@ -128,12 +128,13 @@ func (q *Queries) GetReservation(ctx context.Context, arg GetReservationParams) 
 		&i.ExpiresAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Round,
 	)
 	return i, err
 }
 
 const getReservationByIdempotencyKey = `-- name: GetReservationByIdempotencyKey :one
-SELECT id, store_id, product_id, user_id, qty, status, order_id, idempotency_key, expires_at, created_at, updated_at FROM inventory.reservations WHERE user_id = $1 AND idempotency_key = $2
+SELECT id, store_id, product_id, user_id, qty, status, order_id, idempotency_key, expires_at, created_at, updated_at, round FROM inventory.reservations WHERE user_id = $1 AND idempotency_key = $2
 `
 
 type GetReservationByIdempotencyKeyParams struct {
@@ -156,12 +157,13 @@ func (q *Queries) GetReservationByIdempotencyKey(ctx context.Context, arg GetRes
 		&i.ExpiresAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Round,
 	)
 	return i, err
 }
 
 const getStock = `-- name: GetStock :one
-SELECT store_id, product_id, total, available, reserved, sold, version, price_paise, is_flash, updated_at FROM inventory.stock WHERE store_id = $1 AND product_id = $2
+SELECT store_id, product_id, total, available, reserved, sold, version, price_paise, is_flash, updated_at, round FROM inventory.stock WHERE store_id = $1 AND product_id = $2
 `
 
 type GetStockParams struct {
@@ -183,6 +185,7 @@ func (q *Queries) GetStock(ctx context.Context, arg GetStockParams) (InventorySt
 		&i.PricePaise,
 		&i.IsFlash,
 		&i.UpdatedAt,
+		&i.Round,
 	)
 	return i, err
 }
@@ -341,6 +344,23 @@ func (q *Queries) NearestStoresWithStock(ctx context.Context, arg NearestStoresW
 	return items, nil
 }
 
+const releaseEarlierRounds = `-- name: ReleaseEarlierRounds :exec
+UPDATE inventory.reservations SET status = 'RELEASED', updated_at = now()
+ WHERE store_id = $1 AND product_id = $2 AND status IN ('ACTIVE','HELD') AND round < $3::int
+`
+
+type ReleaseEarlierRoundsParams struct {
+	StoreID   string `json:"store_id"`
+	ProductID string `json:"product_id"`
+	Round     int32  `json:"round"`
+}
+
+// Reservations that slipped in between releasing the open ones and locking the stock row for the new round.
+func (q *Queries) ReleaseEarlierRounds(ctx context.Context, arg ReleaseEarlierRoundsParams) error {
+	_, err := q.db.Exec(ctx, releaseEarlierRounds, arg.StoreID, arg.ProductID, arg.Round)
+	return err
+}
+
 const releaseOpenReservationsForSku = `-- name: ReleaseOpenReservationsForSku :exec
 UPDATE inventory.reservations SET status = 'RELEASED', updated_at = now()
  WHERE store_id = $1 AND product_id = $2 AND status IN ('ACTIVE','HELD')
@@ -361,11 +381,11 @@ WITH s AS (
   UPDATE inventory.stock
      SET available = available - $1::int, reserved = reserved + $1::int, version = version + 1, updated_at = now()
    WHERE store_id = $2::text AND product_id = $3::text AND available >= $1::int
-   RETURNING store_id, product_id, total, available, reserved, sold, version, price_paise
+   RETURNING store_id, product_id, total, available, reserved, sold, version, price_paise, round
 ), r AS (
-  INSERT INTO inventory.reservations (id, store_id, product_id, user_id, qty, status, expires_at, idempotency_key)
+  INSERT INTO inventory.reservations (id, store_id, product_id, user_id, qty, status, expires_at, idempotency_key, round)
   SELECT $4::uuid, s.store_id, s.product_id, $5::text, $1::int, 'ACTIVE',
-         now() + (interval '1 millisecond' * $6::bigint), $7::text
+         now() + (interval '1 millisecond' * $6::bigint), $7::text, s.round
     FROM s
   RETURNING id, expires_at
 ), o AS (
@@ -439,8 +459,9 @@ INSERT INTO inventory.stock (store_id, product_id, total, available, reserved, s
 VALUES ($1, $2, $3::int, $3::int, 0, 0, 1, $4, $5)
 ON CONFLICT (store_id, product_id) DO UPDATE
    SET total = EXCLUDED.total, available = EXCLUDED.total, reserved = 0, sold = 0, version = inventory.stock.version + 1,
+       round = inventory.stock.round + 1,
        price_paise = EXCLUDED.price_paise, is_flash = EXCLUDED.is_flash, updated_at = now()
-RETURNING store_id, product_id, total, available, reserved, sold, version, price_paise, is_flash, updated_at
+RETURNING store_id, product_id, total, available, reserved, sold, version, price_paise, is_flash, updated_at, round
 `
 
 type SeedStockParams struct {
@@ -471,6 +492,7 @@ func (q *Queries) SeedStock(ctx context.Context, arg SeedStockParams) (Inventory
 		&i.PricePaise,
 		&i.IsFlash,
 		&i.UpdatedAt,
+		&i.Round,
 	)
 	return i, err
 }

@@ -121,6 +121,7 @@ type InventoryReservation struct {
 	ExpiresAt      time.Time  `json:"expires_at"`
 	CreatedAt      time.Time  `json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
+	Round          int32      `json:"round"`
 }
 
 type InventoryStock struct {
@@ -134,6 +135,7 @@ type InventoryStock struct {
 	PricePaise int32     `json:"price_paise"`
 	IsFlash    bool      `json:"is_flash"`
 	UpdatedAt  time.Time `json:"updated_at"`
+	Round      int32     `json:"round"`
 }
 
 type InventoryStore struct {

@@ -76,6 +76,11 @@ func (r *Repo) Reserve(ctx context.Context, in ReserveInput) (ReserveResult, err
 	case !store.IsNoRows(err):
 		return ReserveResult{}, err
 	}
+	if idem != nil { // no stock left, but perhaps this very request took the last unit and its answer was lost
+		if prev, err := r.Q.GetReservationByIdempotencyKey(ctx, inventorydb.GetReservationByIdempotencyKeyParams{UserID: in.UserID, IdempotencyKey: idem}); err == nil {
+			return ReserveResult{Kind: "ok", ReservationID: prev.ID, ExpiresAt: prev.ExpiresAt, Replayed: true}, nil
+		}
+	}
 	st, err := r.Q.GetStock(ctx, inventorydb.GetStockParams{StoreID: in.StoreID, ProductID: in.ProductID})
 	if store.IsNoRows(err) {
 		return ReserveResult{Kind: "unknown_sku"}, nil
@@ -258,7 +263,8 @@ type SeedInput struct {
 	Lat, Lng                 float64
 }
 
-// Seed (re)sets stock for a SKU: releases open holds, upserts the row, emits inventory.stock.seeded.
+// Seed (re)sets stock for a SKU and starts a new round: it releases open holds, sets the row and emits
+// inventory.stock.seeded. Reservations first, then stock: the order in which confirming and releasing lock them too.
 func (r *Repo) Seed(ctx context.Context, in SeedInput) (inventorydb.InventoryStock, error) {
 	var out inventorydb.InventoryStock
 	err := store.Tx(ctx, r.Pool, func(tx pgx.Tx) error {
@@ -271,6 +277,9 @@ func (r *Repo) Seed(ctx context.Context, in SeedInput) (inventorydb.InventorySto
 		}
 		st, err := q.SeedStock(ctx, inventorydb.SeedStockParams{StoreID: in.StoreID, ProductID: in.ProductID, Stock: in.Stock, PricePaise: in.PricePaise, IsFlash: in.IsFlash})
 		if err != nil {
+			return err
+		}
+		if err := q.ReleaseEarlierRounds(ctx, inventorydb.ReleaseEarlierRoundsParams{StoreID: in.StoreID, ProductID: in.ProductID, Round: st.Round}); err != nil {
 			return err
 		}
 		out = st
