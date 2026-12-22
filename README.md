@@ -12,7 +12,7 @@
 ![sqlc](https://img.shields.io/badge/sqlc-pgx%2Fv5-6E4AFF)
 ![goose](https://img.shields.io/badge/migrations-goose-555)
 ![oversell](https://img.shields.io/badge/oversell-0-brightgreen)
-![load](https://img.shields.io/badge/k6-1350_req%2Fs_·_0_errors_in_the_spike-brightgreen)
+![load](https://img.shields.io/badge/k6-3%2C500_req%2Fs_·_0_errors-brightgreen)
 ![chaos](https://img.shields.io/badge/chaos_test-0_events_lost-brightgreen)
 
 </div>
@@ -21,23 +21,25 @@
 **never oversells**, **sheds load instead of falling over**, and keeps **app stock within ~1 s of the shelf**.
 (The binary is called `blinkut`, matching the brief.)
 
-| Result (GitHub Actions, reproducible) | |
+| Result (on a GitHub machine, repeated on every change) | |
 |---|---|
-| Throughput, flash scenario | **1,350 req/s**, p95 **191–369 ms** over two runs, error rate **0** |
-| Units sold vs. stock | **2,000 / 2,000**, oversell **0** (audited from the DB, k6 threshold `== 0`) |
-| Full checkout run, one hot product | ~210 orders/s; every order settled (CONFIRMED or FAILED, none stuck) |
-| Chaos: SIGKILL a consumer mid-flow | produced 1161 · applied 1161 · **lost 0** |
-| Race detector (`go test -race`) | whole suite, every push |
-| Deployment rehearsal | real image, 100-connection Postgres, public port only: 19 judge checks, a spike and 2 AI ops drills, every push |
+| The brief's 3,000 requests a second on one product | **3,521 req/s** at the peak with browsing, p95 **142 ms**, **0 errors** |
+| Units sold and stock | **2,000 of 2,000**, oversold **0**, counted in the database |
+| Orders for one product | about 100 to 200 a second depending on the machine, none lost or refunded |
+| An event consumer killed in the middle | **0 events lost** |
+| An inventory server killed in the middle of a sale | **0 oversold**, the sale goes on |
+| Every push | tests with the race detector, 23 judge checks, a spike, a crash and an AI ops drill |
 
-> **All 20 diagrams on one page** (components, deployment, classes, tables, sequences, flowcharts, states):
+> **All 23 diagrams on one page** (components, deployment, classes, tables, sequences, flowcharts, states):
 > [docs/DIAGRAMS.md](docs/DIAGRAMS.md)
+
+**Live site:** not up yet. [Setup](#setup) has the one command that starts it.
 
 ## Contents
 [Architecture](#architecture) · [Life of an order](#life-of-an-order) · [Zero oversell](#zero-oversell-one-statement) ·
 [Reservation states](#reservation-states) · [Saga](#checkout-saga-and-compensation) · [Events](#events-outbox--streams--read-model) ·
 [Spike protection](#spike-protection) · [AI ops copilot](#observability-and-ai-ops-copilot) · [Tech stack](#tech-stack) ·
-[Quick start](#quick-start) · [Check a deployment](#check-a-deployment) · [Requirement map](#how-each-requirement-is-met)
+[Setup](#setup) · [Test logins](#test-logins) · [Check a deployment](#check-a-deployment) · [Feature status](#feature-status) · [AI usage log](#ai-usage-log)
 
 ## Architecture
 
@@ -139,7 +141,8 @@ A unit ends sold or back on the shelf, never both.
 flowchart TD
   W[webhook arrives] --> S{signature valid and<br/>less than 5 min old?}
   S -->|no| E[400 invalid_signature]
-  S -->|yes| D{event id seen before?}
+  S -->|yes| FM[read it: our own format,<br/>Razorpay, Stripe or a bare status]
+  FM --> D{event id seen before?}
   D -->|yes| DU[200 duplicate]
   D -->|no| L[lock the order row]
   L --> T{type}
@@ -194,7 +197,8 @@ flowchart LR
 ```
 
 At-least-once delivery plus idempotent consumers gives effectively-once application. Same product → same
-partition → in order. A dead consumer's pending events are reclaimed by the next lease holder.
+partition → in order. A dead consumer's pending events are reclaimed by the next lease holder. Redis deletes an event only
+after every group has confirmed it; the outbox keeps the full history.
 
 ## Spike protection
 
@@ -202,7 +206,7 @@ partition → in order. A dead consumer's pending events are reclaimed by the ne
 
 ```mermaid
 flowchart TD
-  Q[POST /api/cart/reserve] --> F1{more than 4,000<br/>in flight?}
+  Q[POST /api/cart/reserve] --> F1{more than 2,000<br/>in flight?}
   F1 -->|yes| X1[429 overloaded]
   F1 -->|no| J{valid JWT?}
   J -->|no| XJ[401]
@@ -214,7 +218,7 @@ flowchart TD
   F4 -->|no| X4[429 waiting_room<br/>position + Retry-After]
   F4 -->|yes| F5{inventory breaker open?}
   F5 -->|yes| X5[429 shedding_load]
-  F5 -->|no| F6{room in the SKU's<br/>bulkhead?}
+  F5 -->|no| F6{room in the line for this<br/>product, and in total?}
   F6 -->|no| X6[429 backpressure]
   F6 -->|yes| SQL{one SQL statement:<br/>available >= qty?}
   SQL -->|yes| OK[200 reservation_id]
@@ -223,7 +227,8 @@ flowchart TD
 
 Checks 2–4 run as one Redis Lua script (one round-trip). Reads never touch inventory: the catalog serves from an
 L1/L2 cache invalidated by events, with stale-if-error. Settlement (webhooks, confirms) has its own DB pool and HTTP
-lanes, so a browse storm cannot starve payments.
+lanes, so a browse storm cannot starve payments. New checkouts also wait in a short line of their own, so paid orders
+always finish first ([diagram 23](docs/DIAGRAMS.md#23-flowchart-paid-orders-first)).
 
 ## Observability and AI ops copilot
 
@@ -249,7 +254,8 @@ sequenceDiagram
 ```
 
 Ask it *"why did checkout errors spike at 20:03?"* and it compares windows, finds the new error signature and the
-change that preceded it, and answers with evidence.
+change that preceded it, and answers with evidence. Times are Indian time. If nothing went wrong at 20:03, it says so and
+names the nearest failures instead.
 
 | More detail | |
 |---|---|
@@ -293,32 +299,55 @@ internal/ops/           AI ops copilot, MCP, dashboard        internal/e2e/     
 contracts/  deploy/  loadtest/  scripts/  docs/
 ```
 
-## Quick start
+## Setup
 
-**Docker (full topology, 2x inventory/catalog replicas, Prometheus, Grafana):**
+**1. Docker, everything at once** (every service in its own container, two copies of inventory and catalog):
 ```bash
+git clone https://github.com/soumyadeepSaha/xyz && cd xyz
 docker compose up --build
-# API http://localhost:8080   Swagger http://localhost:8080/docs
-# Live ops dashboard + AI copilot http://localhost:8080/dashboard   Grafana http://localhost:3000
+# Front page http://localhost:8080   API docs http://localhost:8080/docs
+# Live dashboard http://localhost:8080/dashboard   Grafana http://localhost:3000
 ```
 
-**Local (Go 1.26, Postgres 16, Redis 7):**
+**2. Without Docker** (Go 1.26, Postgres 16, Redis 7):
 ```bash
-make run                      # migrate + every service in one process (EVAL_ENABLED=true)
-SERVICE=gateway ./bin/blinkut # or one process per service: gateway, inventory, checkout, catalog, payment-mock, notification, ops-copilot
-make test                     # unit + integration + contract + e2e (uses blinkut_test DB and Redis DB 1)
-make generate                 # sqlc generate after editing db/queries or db/migrations
+make run          # creates the tables and starts every service in one process, test hooks on
+make test         # all tests, with their own database (blinkut_test) and Redis DB 1
+make generate     # after changing db/queries or db/migrations
 ```
+To run one process per service: `SERVICE=gateway ./bin/blinkut`, then the same for inventory, checkout, catalog, payment-mock,
+notification and ops-copilot.
 
-**One-click public deploy:** `render.yaml` (Render Blueprint: one container `SERVICE=all` + managed Postgres + Key Value).
-Kubernetes: `helm install blinkut deploy/helm/blinkut` (HPA, PDB, probes, per-service deployments).
+**3. On the internet:** one command in [Google Cloud Shell](https://shell.cloud.google.com), in a project with billing or the free
+trial switched on. It creates one server in Mumbai with HTTPS, starts everything and runs the 23 checks:
+```bash
+git clone https://github.com/soumyadeepSaha/xyz && bash xyz/deploy/gcp/up.sh
+bash xyz/deploy/gcp/loadtest.sh    # 3,000 requests a second from a second machine
+bash xyz/deploy/gcp/down.sh        # removes everything; the server costs money while it exists
+```
+Other ways: `render.yaml` (one container on Render, paid plans) and `helm install blinkut deploy/helm/blinkut` (Kubernetes).
 
-Render's plans in the blueprint are paid; check current prices first. Leave `ANTHROPIC_API_KEY` unset on a public
-deployment: `/api/ops/ask` is open to everyone, and the copilot works without it.
+**Settings:** every one has a default that works locally. [`.env.example`](.env.example) lists them with an explanation. There
+are no real secrets in this repo: `whsec_aiopen_r2_test` is the test secret from the hackathon brief, and `deploy/gcp`
+creates its own random keys on the server. Leave `ANTHROPIC_API_KEY` empty on a public site, because `/api/ops/ask` is
+open to everyone; the copilot works without it.
+
+## Test logins
+
+There are no passwords. A buyer is an id with a signed token, and the test hooks hand them out (`EVAL_ENABLED=true`):
+
+| You want | Call | You get |
+|---|---|---|
+| Stock and many buyers, as in the brief | `POST /api/eval/setup` with `store_id, product_id, stock, users` | `{"users":[{"id","token"},…]}` |
+| One buyer | `POST /api/auth/token` with `{"user_id":"asha"}` | `{"user_id","token"}` |
+| To click instead | open the front page | it creates 500 buyers itself |
+
+Send the token as `Authorization: Bearer <token>`. `users` may be a number or a list of ids. Breaking payments for a demo needs
+the site's own key (`DEMO_TOKEN`), so that visitors cannot do it.
 
 ## Check a deployment
 ```bash
-blinkut verify https://<your-url>    # the judges' steps: 300 buyers for 50 units, checkout, decline, lost webhook, bonuses…
+blinkut verify https://<your-url>    # 23 checks: 300 buyers for 50 units, double tap, decline, forged and lost webhooks, bonuses…
 make rehearsal                       # before deploying: one process, 100 DB connections, public port only
 BASE_URL=https://<your-url> DEMO_TOKEN=<token> blinkut incident payment   # break payments for 45 s, then ask the AI why
 ```
@@ -336,21 +365,38 @@ curl -s -XPOST $B/api/checkout -H "authorization: Bearer $T" -H 'Idempotency-Key
 curl -s "$B/api/orders/<order id>?include=saga" -H "authorization: Bearer $T"   # -> CONFIRMED once the signed webhook lands
 curl -s "$B/api/eval/stats?store_id=s1&product_id=p1"                        # -> oversold: 0, invariant_ok: true
 ```
-To see a failure on demand, add `-H 'X-Simulate-Payment: decline'` (order `FAILED`, unit back on sale) or
+Payments succeed unless you ask otherwise. To see a failure, add `-H 'X-Simulate-Payment: decline'` (order `FAILED`, unit back on sale) or
 `-H 'X-Simulate-Payment: lost_webhook'` (still `CONFIRMED`, about 10 s later) to the checkout call. Each affects that order alone.
 ```bash
 curl -s -XPOST $B/api/ops/ask -H 'content-type: application/json' -d '{"question":"why did checkout errors spike in the last 10 minutes?"}'
 ```
 
-## How each requirement is met
+## Feature status
+
+| Feature | Status | Checked by |
+|---|---|---|
+| **M1** separate services and contracts | done | contract tests, 7 processes in CI |
+| **M2** inventory with zero oversell | done | 3,000 buyers at once for 250 units, load tests |
+| **M3** checkout saga with signed webhooks | done | end-to-end tests for every outcome |
+| **M4** events, outbox, replay | done | rebuild and duplicate tests |
+| **M5** spike protection | done | overload tests: 429 instead of errors |
+| **M6** load test | done on GitHub's machines, **live run still to do** | [RESULTS.md](loadtest/results/RESULTS.md) |
+| **M7** logs, metrics, AI ops assistant | done | CI breaks payments and checks the answer |
+| **G1** chaos test · **G2** dead-letter queue and replay | done | kills a consumer, kills an inventory copy |
+| **Bonus** nearest store, restock suggestions, Kubernetes | done; the Helm chart is checked but not run on a cluster | `blinkut verify`, `helm lint` |
+| Public site | scripts tested on a clean machine, **not deployed yet** | CI `server` job |
+
+Not built: real payments, real SMS or email (notifications are only saved), user sign-up, and an admin page for stock.
+
+### Where each requirement lives
 
 | Req | Where | How |
 |---|---|---|
 | **M1** services & contracts | `internal/*`, `contracts/` | 7 services (+ broker), schema-per-service with per-service sqlc packages, OpenAPI 3.1, JSON Schema per event (contract-tested), user JWT at the edge + audience-scoped internal JWTs |
-| **M2** inventory, zero oversell | `db/queries/inventory.sql`, `internal/inventory` | single-statement conditional decrement + reservation + outbox; `CHECK (available>=0)` and `available+reserved+sold=total`; reserve → hold → confirm/release; TTL sweeper with `SKIP LOCKED`; tests fire 3,000 concurrent reserves at one SKU |
+| **M2** inventory, zero oversell | `db/queries/inventory.sql`, `internal/inventory` | single-statement conditional decrement + reservation + outbox; `CHECK (available>=0)` and `available+reserved+sold=total`; reserve → hold → confirm/release; TTL sweeper with `SKIP LOCKED`; tests fire 3,000 concurrent reserves at one SKU; a crashed copy costs nobody a unit |
 | **M3** checkout saga | `internal/checkout/saga.go` | orchestrated saga, mock PSP with delayed/signed/dropped/duplicated/declined webhooks, compensation (release, refund), deadline recovery, idempotency at every hop |
 | **M4** event-driven sync | `internal/platform/events`, `internal/catalog` | transactional outbox (no dual writes), relay leader, 16 ordered partitions, idempotent version-guarded consumers, read model < 1 s, replay (rewind / atomic rebuild) |
-| **M5** spike protection | `internal/gateway` | one-round-trip Lua edge admission (sold-out fast path, per-user token bucket, FIFO waiting room), in-flight cap, circuit breakers, per-SKU bulkhead, event-invalidated L1/L2 cache + stale-if-error; catalog never calls inventory |
+| **M5** spike protection | `internal/gateway` | one-round-trip Lua edge admission (sold-out fast path, per-user token bucket, FIFO waiting room), in-flight cap, circuit breakers, bulkheads, paid orders first, event-invalidated L1/L2 cache + stale-if-error; catalog never calls inventory |
 | **M6** load test | `loadtest/flash-sale.js` | k6: browse + flash scenarios, reserve → checkout → double-tap retry; reports req/s, p95, error rate and audited **oversell count** (threshold `==0`); same run reproducible in CI |
 | **M7** observability & AI ops | `internal/platform/logx`, `internal/platform/metrics`, `internal/ops` | correlation ids across HTTP, events and the PSP round-trip; RED + business metrics; Grafana + built-in dashboard; AI copilot (rules engine + Claude tool use) and an MCP server |
 | **G1** chaos | `blinkut chaos` | SIGKILL a consumer mid-flow → lease takeover + `XAUTOCLAIM` → 0 events lost (runs in CI) |
@@ -368,8 +414,32 @@ blinkut mcp                       # AI ops copilot as an MCP server (stdio)
 k6 run -e BASE_URL=… loadtest/flash-sale.js
 ```
 
+## AI usage log
+
+This project was built with **Claude** (Anthropic), working as a coding agent. Commits it worked on carry a
+`Co-Authored-By: Claude` line.
+
+| | |
+|---|---|
+| **What Claude wrote** | nearly all of the code, tests, deployment scripts, diagrams and documentation, from the hackathon brief and the directions below |
+| **What Soumyadeep decided** | the switch from TypeScript to Go, goose for migrations, sqlc and pgx for data access, replacing the first version completely, the scope of each round of fixes, and what goes in the docs |
+| **How AI-written code was checked** | every push runs the tests with the race detector, a deployment rehearsal, a crash test and an AI ops drill; load tests count oversold units in the database, not in the test script |
+| **AI inside the product** | the ops assistant answers with fixed rules. With `ANTHROPIC_API_KEY` set, Claude uses the same tools to refine the answer |
+
+Mistakes in AI-written code that testing caught:
+
+| Date | What was wrong | What changed |
+|---|---|---|
+| 22 Dec | the practice provider never really sent its duplicate webhooks, so that case was untested | duplicates are sent, and an end-to-end test covers them |
+| 22 Dec | one process wanted 145 database connections on a server that allows 100 | pools fit themselves to the server |
+| 23 Dec | Redis was full after about 68,000 orders and payments stopped | confirmed events are deleted after a minute |
+| 23 Dec | under overload, 1,979 paid orders were refunded | paid orders are finished first |
+| 23 Dec | the assistant counted the provider's recovery as a failure | recoveries and unrelated errors no longer count |
+| 23 Dec | seeding a product again made old sales look like oversold units | each seeding starts a new round |
+| 23 Dec | following one order read the whole log and could time out | followed orders have their own small log |
+
 ## Configuration
 See `.env.example`. Notable: `EVAL_ENABLED` (test hooks), `PAYMENT_WEBHOOK_SECRET` (default `whsec_aiopen_r2_test`),
-`RESERVATION_TTL_SEC`, `PAYMENT_TIMEOUT_SEC`, `FLASH_ADMIT_PER_SEC`, `USER_RATE_PER_SEC`, `PER_SKU_CONCURRENCY`,
+`RESERVATION_TTL_SEC`, `PAYMENT_TIMEOUT_SEC`, `FLASH_ADMIT_PER_SEC`, `USER_RATE_PER_SEC`, `PER_SKU_CONCURRENCY`, `CHECKOUT_CONCURRENCY`, `STREAM_KEEP_SEC`,
 `PAYMENT_RECHECK_MS`, `DB_MAX_CONNS` (0 = fit to the server), `REDIS_POOL`, `CLIENT_IP_HEADER`, `DEMO_TOKEN`,
 `ANTHROPIC_API_KEY` (optional), `OPS_TIMEZONE` (default Asia/Kolkata).

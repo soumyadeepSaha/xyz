@@ -1,7 +1,7 @@
 # Event catalogue
 
-Machine-readable JSON Schemas live in [`contracts/events/`](../contracts/events); `test/contracts.test.ts`
-validates every event inventory actually emits against them.
+Machine-readable JSON Schemas live in [`contracts/events/`](../contracts/events); the
+contract test in `internal/inventory` checks the events the services really send against them.
 
 ## Envelope (all events)
 
@@ -21,6 +21,10 @@ validates every event inventory actually emits against them.
 Transport: written to `<producer>.outbox` **in the same transaction** as the state change; the relay leader XADDs it
 to `stream:<topic>:p<n>` (`topic` = `inventory` or `orders`) with field `e` = JSON envelope. Published rows stay in
 the outbox as the replayable event log.
+
+Redis keeps an event until every consumer group has confirmed it and it is a minute old (`STREAM_KEEP_SEC`). If a group is
+more than 100,000 events behind (`STREAM_MAX_BEHIND`), the relay pauses and events wait in the outbox. The stream is
+the delivery van, the outbox is the archive.
 
 ## Topic `inventory` (producer: inventory, key: `store:product`)
 
@@ -76,5 +80,6 @@ Consumers: **notification** (one message per event, idempotent).
 
 * At-least-once delivery; handlers are idempotent (`processed_events` + `version` guards).
 * Ordered per partition key (single owner per partition via Redis lease).
-* Poison messages: 5 attempts with exponential backoff, then `dlq:<group>` (`blinkut dlq list|replay <group>`).
+* Poison messages: 5 attempts with exponential backoff, then `dlq:<group>` (`blinkut dlq list|replay <group>`). An event is
+  confirmed only once it is safely in that queue.
 * Replay: `blinkut replay rebuild` (read model from the event log, atomic) or `blinkut replay rewind`.

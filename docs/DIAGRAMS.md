@@ -2,10 +2,11 @@
 
 GitHub draws every diagram on this page. Names match the code, so you can search for any of them.
 
-**Structure:** [1 components](#1-components) · [2 deployments](#2-two-ways-to-deploy-it) · [3 classes: buying](#3-classes-the-buying-path) · [4 classes: events](#4-classes-events-and-operations) · [5 tables](#5-tables)
+**Structure:** [1 components](#1-components) · [2 deployments](#2-three-ways-to-deploy-it) · [3 classes: buying](#3-classes-the-buying-path) · [4 classes: events](#4-classes-events-and-operations) · [5 tables](#5-tables)
 **Sequences:** [6 successful order](#6-sequence-a-successful-order) · [7 last unit](#7-sequence-two-buyers-one-unit) · [8 declined](#8-sequence-a-declined-payment) · [9 lost webhook](#9-sequence-the-webhook-is-lost) · [10 late money](#10-sequence-money-arrives-after-the-deadline) · [11 double tap](#11-sequence-the-buyer-taps-pay-twice) · [12 consumer dies](#12-sequence-a-consumer-dies-mid-batch) · [13 AI answer](#13-sequence-why-did-checkout-errors-spike)
 **Flowcharts:** [14 admission](#14-flowchart-getting-past-the-gateway) · [15 webhook](#15-flowchart-settling-a-webhook) · [16 recovery](#16-flowchart-the-recovery-worker) · [17 breaker](#17-flowchart-when-the-circuit-breaker-counts-a-failure) · [18 connections](#18-flowchart-sharing-100-database-connections)
 **States:** [19 reservation](#19-states-a-reservation) · [20 order](#20-states-an-order)
+**Found by stress tests:** [21 a server copy dies](#21-sequence-a-server-copy-dies-in-the-middle-of-a-sale) · [22 what Redis may forget](#22-flowchart-what-redis-may-forget) · [23 paid orders first](#23-flowchart-paid-orders-first)
 
 ## 1. Components
 
@@ -25,10 +26,18 @@ flowchart TB
   RS -.->|order events| NOT[notification :8086]
 ```
 
-## 2. Two ways to deploy it
+## 2. Three ways to deploy it
 
 ```mermaid
 flowchart TB
+  subgraph L[Live site: one Google Cloud server in Mumbai, deploy/gcp/up.sh]
+    direction LR
+    U0[Internet] -->|HTTPS, ports 80 and 443 only| CY[Caddy]
+    CY --> G0[gateway]
+    G0 --> S0[inventory x2, catalog x2, checkout<br/>payment-mock, notification, ops-copilot]
+    S0 --> D0[(Postgres)]
+    S0 --> R0[(Redis)]
+  end
   subgraph A[Small: one container, SERVICE=all, render.yaml]
     direction LR
     U1[Internet] -->|HTTPS, one public port| P1[blinkut process<br/>all 7 services]
@@ -44,6 +53,7 @@ flowchart TB
     S2 --> R2[(Redis)]
     N2[notification pods] --> R2
   end
+  L ~~~ A
   A ~~~ B
 ```
 
@@ -212,6 +222,7 @@ erDiagram
     int reserved
     int sold
     bigint version
+    int round "goes up at every seeding"
   }
   RESERVATIONS {
     uuid id PK
@@ -219,6 +230,7 @@ erDiagram
     int qty
     text status
     uuid order_id
+    int round "of the stock it came from"
     timestamptz expires_at
   }
   ORDERS {
@@ -455,7 +467,7 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-  Q[POST /api/cart/reserve] --> F1{more than 4,000<br/>in flight?}
+  Q[POST /api/cart/reserve] --> F1{more than 2,000<br/>in flight?}
   F1 -->|yes| X1[429 overloaded]
   F1 -->|no| J{valid JWT?}
   J -->|no| XJ[401]
@@ -467,7 +479,7 @@ flowchart TD
   F4 -->|no| X4[429 waiting_room<br/>position + Retry-After]
   F4 -->|yes| F5{inventory breaker open?}
   F5 -->|yes| X5[429 shedding_load]
-  F5 -->|no| F6{room in the SKU's<br/>bulkhead?}
+  F5 -->|no| F6{room in the line for this<br/>product, and in total?}
   F6 -->|no| X6[429 backpressure]
   F6 -->|yes| SQL{one SQL statement:<br/>available >= qty?}
   SQL -->|yes| OK[200 reservation_id]
@@ -480,7 +492,8 @@ flowchart TD
 flowchart TD
   W[webhook arrives] --> S{signature valid and<br/>less than 5 min old?}
   S -->|no| E[400 invalid_signature]
-  S -->|yes| D{event id seen before?}
+  S -->|yes| FM[read it: our own format,<br/>Razorpay, Stripe or a bare status]
+  FM --> D{event id seen before?}
   D -->|yes| DU[200 duplicate]
   D -->|no| L[lock the order row]
   L --> T{type}
@@ -524,7 +537,9 @@ flowchart TD
   C[call to another service] --> O{breaker for this<br/>target and lane open?}
   O -->|yes| FF[fail fast]
   O -->|no| D[send the request]
-  D --> R{result}
+  D --> BR{connection broke?}
+  BR -->|yes, once| D
+  BR -->|no| R{result}
   R -->|answer below 500| OK[success: reset the count]
   R -->|our caller hung up| CN[canceled: not counted]
   R -->|timeout, refused or 5xx| F[count one failure]
@@ -542,8 +557,8 @@ flowchart TD
   B --> W{pools of the services<br/>in this process fit?}
   W -->|yes| K[keep the default sizes]
   W -->|no: 145 wanted, 70 allowed| P[shrink every pool in proportion]
-  P --> H[shrink the per-SKU bulkhead to match]
-  H --> G[start serving: 67 connections at most]
+  P --> H[shrink the bulkheads to match, so confirming<br/>and releasing always have a connection]
+  H --> G[start serving: at most 70 connections]
   K --> G2[start serving]
 ```
 
@@ -578,3 +593,61 @@ stateDiagram-v2
   EXPIRED --> [*]
   REFUNDED --> [*]
 ```
+
+## 21. Sequence: a server copy dies in the middle of a sale
+
+```mermaid
+sequenceDiagram
+  participant U as Buyer
+  participant G as gateway
+  participant A as inventory copy A
+  participant B as inventory copy B
+  participant DB as Postgres
+  U->>G: reserve
+  Note over G: adds a key if the buyer sent none
+  G->>A: reserve, key k7
+  A->>DB: take 1 unit, save reservation with k7
+  Note over A: killed before it can answer
+  A--xG: connection broken
+  Note over G: waits 20 ms, asks once more
+  G->>B: reserve, key k7
+  B->>DB: is there a reservation with k7?
+  DB-->>B: yes
+  B-->>G: the same reservation
+  G-->>U: 200, and only 1 unit was taken
+```
+
+Try it: `bash scripts/crash.sh` kills a copy during a sale. CI does this on every push.
+
+## 22. Flowchart: what Redis may forget
+
+```mermaid
+flowchart TD
+  E[an event in a stream] --> C{confirmed by every<br/>consumer group?}
+  C -->|no| K[keep it, however old]
+  C -->|yes| O{older than 1 minute?}
+  O -->|no| K
+  O -->|yes| X[delete it from Redis]
+  X -.-> H[(outbox table in Postgres<br/>still has it, for a rebuild)]
+  K --> B{a group more than<br/>100,000 events behind?}
+  B -->|no| P[publish new events as usual]
+  B -->|yes| W[pause: new events wait<br/>in the outbox]
+```
+
+## 23. Flowchart: paid orders first
+
+```mermaid
+flowchart TD
+  N[new checkout] --> Q{line longer than 400?}
+  Q -->|yes| R[429 + Retry-After<br/>no database work]
+  Q -->|no| S{one of 16 places free<br/>within 5 s?}
+  S -->|no| R
+  S -->|yes| O[hold stock, create order]
+  W[payment webhook] --> V{this event already<br/>being handled?}
+  V -->|yes| SH[wait, share its result]
+  V -->|no| D[settle it with its own connections,<br/>even if the provider hangs up]
+  O --> DB[(Postgres)]
+  D --> DB
+```
+
+Before this, 120 orders a second on two cores ended with 1,979 paid orders refunded. The same test now confirms every order.

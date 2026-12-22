@@ -1,16 +1,21 @@
 # Walkthrough script (≈10 minutes)
 
-## 0. Boot
-`docker compose up --build` (or `make run`). Open `http://localhost:8080/dashboard`.
-On the live site, run `blinkut verify https://<your-url>` ten minutes before the judges arrive.
+## 0. Before you start
+Live site: run `blinkut verify https://<your-url>` ten minutes before, and open the page with your key
+(`https://<your-url>/#key=<DEMO_TOKEN>`, printed by `deploy/gcp/up.sh`). Local: `docker compose up --build` or `make run`.
+
+**Most of this demo needs only the front page.** Go down it from top to bottom: run a sale of 50 boxes for 500 buyers, try the
+four cheats, follow one order through six services, break payments for 45 seconds and ask the AI why, then the two bonus
+features. The commands below are for judges who want to see it in a terminal.
 
 ## 1. Zero oversell (2 min)
 ```bash
-k6 run -e PEAK_RPS=800 -e STOCK=1000 loadtest/flash-sale.js
+k6 run loadtest/flash-sale.js                    # about a minute
+k6 run -e PROFILE=full loadtest/flash-sale.js    # the brief's 3,000 requests a second; needs 4 CPUs
 ```
-Point at the summary: `units_sold_confirmed 1000`, `oversell_count 0`, `error_rate 0`, tens of thousands of
-`409 sold_out` served from the Redis fast path. Then `curl '/api/eval/stats?store_id=…&product_id=…'` → `invariant_ok: true`.
-Why it holds: one conditional `UPDATE … WHERE available >= qty` + `CHECK` constraints (ARCHITECTURE §2).
+Point at the summary: every unit sold, `oversell_count 0`, `error_rate 0`, and the many `409 sold_out` answered from
+Redis. Then `curl '/api/eval/stats?store_id=…&product_id=…'` → `invariant_ok: true`.
+Why it holds: one conditional `UPDATE … WHERE available >= qty` + `CHECK` constraints (ARCHITECTURE §3).
 
 ## 2. Saga + idempotency (2 min)
 Reserve → checkout twice with the same `Idempotency-Key` (second response has `idempotent-replayed: true`, same id) →

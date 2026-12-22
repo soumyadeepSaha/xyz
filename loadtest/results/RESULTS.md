@@ -1,81 +1,65 @@
 # Load test evidence
 
-**Where:** GitHub-hosted runner, workflow `.github/workflows/loadtest.yml`, run [50993089893](https://github.com/soumyadeepSaha/xyz/actions/runs/50993089893) on commit
-`6cc9922`. Postgres 16 and Redis 7 in Docker, each service a separate `blinkut` process and k6, all on the same machine.
-Re-run any time from the Actions tab (**loadtest → Run workflow**) or locally with the same flags.
+**Where:** a GitHub-hosted machine (4 CPUs, 16 GB), run
+[51191349944](https://github.com/soumyadeepSaha/xyz/actions/runs/51191349944) on 23 December. Postgres, Redis, every
+service as its own process and the load generator all share that one machine. The test runs again on every change to the
+services. Anyone can repeat it: Actions tab, **loadtest**, *Run workflow*, or `k6 run loadtest/flash-sale.js`.
 
-**0 oversell in every run, and every order settled.** Run A had 0 server errors. Run B had 2 in 39,968 requests: two
-reservations hit the gateway's 3 s timeout and got `503` + `Retry-After`.
+**Still to do:** the brief asks for this test on the live deployment. After deploying, run `bash deploy/gcp/loadtest.sh` and add
+its report here.
 
-**Not yet done:** the brief asks for this test on the live deployment. Run it there and add the numbers:
-`k6 run -e BASE_URL=https://<your-url> -e PEAK_RPS=300 -e BROWSE_RPS=50 -e STOCK=500 -e USERS=500 loadtest/flash-sale.js`
+| Profile | What it does | At the peak | p95 all / reserve | Error rate | Sold / stock | Oversold |
+|---|---|---|---|---|---|---|
+| `small` (default) | what a judge can run anywhere, about a minute | 250 req/s | 1.6 / 1.4 ms | 0 | 200 / 200 | **0** |
+| `full` | the brief's 3,000 req/s on one product, plus 500 browsing | **3,521 req/s** | 142 / 50 ms | 0 | 2,000 / 2,000 | **0** |
+| `orders` | plenty of stock, nearly every buyer pays | 206 orders/s confirmed | 1,111 / 1,178 ms | 0 | 15,397 sold | **0** |
 
-## Run A — the 8 PM spike: one product, one store, sell-out
-`PEAK_RPS=1500 BROWSE_RPS=300 DURATION=60s STOCK=2000 USERS=1000`
+*Error rate* counts 5xx answers and network errors. `409 sold out` and `429 try again later` are correct answers in a sale.
+*Oversold* is counted in the database, not by the test script.
+
+## Full: the 8 PM spike
 ```
-==== Blinkut flash-sale load test ====
-base_url                     http://localhost:8080
-product                      diwali-sweets-box
 stock                        2000
-peak_target_rps              1500
-requests_total               114790
-requests_per_sec             1349.9
-p95_ms_all                   368.6
-p95_ms_reserve               315.3
-p99_ms_reserve               1132.4
+requests_total               234572
+requests_per_sec_at_peak     3520.8
+offered_per_sec_at_peak      3500
+not_sent_generator_busy      6749
+p95_ms_all                   142
+p95_ms_reserve               50.3
+p99_ms_reserve               1054.9
 error_rate                   0
-reserve_ok                   2102
-reserve_sold_out_409         56477
-reserve_shed_429             36379
-checkout_ok                  2102
-units_reserved_by_clients    2102
+reserve_ok                   2100
+reserve_sold_out_409         60625
+reserve_try_later_429        134791
+checkout_ok                  2100
 units_sold_confirmed         2000
 oversell_count               0
+result                       PASS
 ```
-* 2,000 units sold exactly once each, audited in the database.
-* After the sell-out, about 56k "too late" requests got a cheap `409 sold_out` from Redis. About 36k were held back by the
-  waiting room with `429`, `Retry-After` and a queue position.
-* `reserve_ok` is above the stock because 5% of mock payments are declined. The saga releases those units and other
-  buyers reserve them again. Sold never exceeds stock.
-* p95 sits on an edge. Most requests take a few milliseconds, but the few percent that arrive in the opening burst queue
-  for the hot row. When that share passes 5%, p95 jumps from milliseconds to hundreds of milliseconds.
+* 2,100 reservations for 2,000 units: 5% of the buyers use a card that is declined on purpose. Their units go back on sale
+  and somebody else gets them.
+* 134,791 answers were `429` with `Retry-After`: the waiting room lets in as many buyers as checkout can serve.
+* The generator could not send 6,749 requests because it shares the machine with the shop.
 
-## Run B — sustained full saga on one hot SKU (reserve → checkout → signed webhook → confirm)
-`PEAK_RPS=300 BROWSE_RPS=100 DURATION=60s STOCK=100000 USERS=1000 SETTLE_SEC=20`
+## Orders: how fast one product can be sold
 ```
-==== Blinkut flash-sale load test ====
-base_url                     http://localhost:8080
-product                      diwali-sweets-box
 stock                        100000
-peak_target_rps              300
-requests_total               39968
-requests_per_sec             419
-p95_ms_all                   2199.8
-p95_ms_reserve               2294
-p99_ms_reserve               2501.6
-error_rate                   0.00005
-reserve_ok                   12789
-reserve_sold_out_409         0
-reserve_shed_429             7062
-checkout_ok                  12789
-units_reserved_by_clients    12789
-units_sold_confirmed         12117
+requests_total               43800
+p95_ms_all                   1111.3
+p95_ms_reserve               1178.1
+error_rate                   0
+reserve_ok                   16205
+reserve_try_later_429        2738
+units_sold_confirmed         15397
 oversell_count               0
+result                       PASS
 ```
-This run is deliberately past the knee: about 210 complete orders/s **on a single (store, product) row**, where every
-reserve, confirm and release takes that row's lock. Reserve p95 rises to about 2.3 s, close to the per-SKU bulkhead's
-2 s wait, and the overflow gets `429` + `Retry-After`. This is the "what breaks first at 10x" bottleneck in
-ARCHITECTURE.md §7, with its fix: split the SKU's stock into buckets. Afterwards every order was CONFIRMED or
-FAILED, none left PENDING_PAYMENT.
+This run offers more than one product can take on purpose. Every reserve, confirm and release locks the same database row,
+so about 206 orders a second is the limit here, buyers wait about a second, and the rest are asked to try again. It is
+what breaks first at 10x; [ARCHITECTURE.md](../../ARCHITECTURE.md), section 9, has the fix. All 16,205 orders ended as
+CONFIRMED (15,397) or FAILED (808 declined cards). None was refunded or left waiting.
 
 ## How much runs vary
-| Run | Code | A: req/s | A: p95 all / reserve | B: orders/s | Oversell |
-|---|---|---|---|---|---|
-| [50885717492](https://github.com/soumyadeepSaha/xyz/actions/runs/50885717492) | before 22 Dec | 1,427 | 11.9 / 4.8 ms | ~280 | 0 |
-| [50989447915](https://github.com/soumyadeepSaha/xyz/actions/runs/50989447915) | current | 1,358 | 191 / 149 ms | ~220 | 0 |
-| [50993089893](https://github.com/soumyadeepSaha/xyz/actions/runs/50993089893) | current | 1,350 | 369 / 315 ms | ~210 | 0 |
-
-The first run was an easier test. The mock provider was meant to send 10% of webhooks twice, but a bug meant it never
-did. It does now, so the current code handles more work. Compared side by side on one machine, the old and new builds
-perform the same with duplicates off, and within about 7% of each other at saturation. The rest is the shared runner.
-Quote the current runs.
+GitHub's machines differ. Nearly the same code confirmed about 103 orders a second on a slow one an hour and a half earlier and 206
+here, and the full profile's p95 was 94 ms then and 142 ms here. Oversold units and errors stayed at 0 in the full profile
+both times. Quote a range, not the best number.
