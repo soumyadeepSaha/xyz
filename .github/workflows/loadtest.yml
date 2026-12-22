@@ -2,8 +2,6 @@ name: loadtest
 # Reproducible load test on a GitHub-hosted runner: services as separate processes, Postgres + Redis in Docker.
 on:
   workflow_dispatch:
-    inputs:
-      peak_rps: { description: "reserve arrival rate at peak", default: "1500" }
   push:
     branches: [main]
     paths: [".github/workflows/loadtest.yml", "loadtest/flash-sale.js"]
@@ -33,10 +31,16 @@ jobs:
           for i in $(seq 1 30); do curl -sf localhost:8080/health && break; sleep 1; done
           curl -sSL https://github.com/grafana/k6/releases/download/v0.54.0/k6-v0.54.0-linux-amd64.tar.gz | tar xz
           nproc; free -g
-      - name: "Run A — 8 PM spike: one product, one store, sell-out"
-        run: ./k6-v0.54.0-linux-amd64/k6 run -q --no-usage-report -e PEAK_RPS=${{ inputs.peak_rps || '1500' }} -e BROWSE_RPS=300 -e DURATION=60s -e STOCK=2000 -e USERS=1000 loadtest/flash-sale.js | tee run-a.txt
-      - name: "Run B — sustained full saga (reserve -> checkout -> webhook -> confirm)"
-        run: ./k6-v0.54.0-linux-amd64/k6 run -q --no-usage-report -e PEAK_RPS=300 -e BROWSE_RPS=100 -e DURATION=60s -e STOCK=100000 -e USERS=1000 -e SETTLE_SEC=20 loadtest/flash-sale.js | tee run-b.txt
+      - name: "small — what the judges re-run"
+        run: ./k6-v0.54.0-linux-amd64/k6 run -q --no-usage-report loadtest/flash-sale.js | tee run-small.txt
+      - name: "full — the brief's 3,000 requests/s on one product at one store, plus browsing"
+        run: ./k6-v0.54.0-linux-amd64/k6 run -q --no-usage-report -e PROFILE=full -e SAVE_JSON=run-full.json loadtest/flash-sale.js | tee run-full.txt
+      - name: "orders — nearly every buyer pays, so this measures orders per second"
+        run: ./k6-v0.54.0-linux-amd64/k6 run -q --no-usage-report -e PROFILE=orders -e SETTLE_SEC=20 -e SAVE_JSON=run-orders.json loadtest/flash-sale.js | tee run-orders.txt
+      - name: nobody paid for nothing
+        run: |
+          docker exec pg psql -U postgres -d blinkut -c "select status, count(*), round(count(*) / extract(epoch from max(created_at) - min(created_at)), 1) as per_second from checkout.orders o join (select store_id s from checkout.orders order by created_at desc limit 1) x on o.store_id = x.s group by 1"
+          test "$(docker exec pg psql -U postgres -d blinkut -tAc "select count(*) from checkout.orders where status in ('REFUNDED', 'PENDING_PAYMENT')")" = 0
       - name: order outcomes after settle
         if: always()
         run: docker exec pg psql -U postgres -d blinkut -c "select status, count(*) from checkout.orders group by 1"
@@ -56,4 +60,4 @@ jobs:
           PY
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: loadtest-results, path: "run-*.txt\nloadtest/results/*.json\n/tmp/*.log" }
+        with: { name: loadtest-results, path: "run-*\n/tmp/*.log" }
