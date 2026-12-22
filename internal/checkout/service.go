@@ -2,8 +2,6 @@ package checkout
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -185,6 +183,7 @@ func (s *Service) replay(ctx context.Context, w http.ResponseWriter, userID, key
 			_, err := w.Write(row.Response)
 			return true, err
 		}
+		time.Sleep(100 * time.Millisecond)
 	}
 	return true, s.inProgress()
 }
@@ -273,78 +272,4 @@ func (s *Service) webhook(w http.ResponseWriter, r *http.Request) error {
 	counter.WithLabelValues(out.Outcome).Inc()
 	s.log.InfoContext(r.Context(), "payment webhook processed", "event", "webhook_processed", "type", ev.Type, "event_id", ev.EventID, "order_id", ev.OrderID, "outcome", out.Outcome)
 	return httpx.JSON(w, 200, map[string]any{"received": true, "outcome": out.Outcome, "order": out.Order})
-}
-
-// ParseWebhook is tolerant of common provider shapes: {id,type,data:{…}}, data.object, status instead of type,
-// order_id at top level or in metadata. Without an id, the event id is the body's SHA-256.
-func ParseWebhook(raw []byte) (WebhookEvent, error) {
-	var b map[string]any
-	if err := json.Unmarshal(raw, &b); err != nil {
-		return WebhookEvent{}, err
-	}
-	data := b
-	if d, ok := b["data"].(map[string]any); ok {
-		data = d
-		if obj, ok := d["object"].(map[string]any); ok {
-			data = obj
-		}
-	}
-	str := func(m map[string]any, k string) string {
-		if v, ok := m[k].(string); ok {
-			return v
-		}
-		return ""
-	}
-	typ := str(b, "type")
-	if typ == "" {
-		st := strings.ToLower(firstOf(str(data, "status"), str(b, "status")))
-		switch st {
-		case "succeeded", "success", "paid", "captured":
-			typ = "payment.succeeded"
-		case "failed", "declined", "failure":
-			typ = "payment.failed"
-		case "":
-		default:
-			typ = "payment." + st
-		}
-	}
-	switch typ {
-	case "payment.success", "payment.captured", "payment_intent.succeeded":
-		typ = "payment.succeeded"
-	case "payment_intent.payment_failed":
-		typ = "payment.failed"
-	}
-	ev := WebhookEvent{
-		EventID: firstOf(str(b, "id"), str(b, "event_id")),
-		Type:    typ,
-		OrderID: firstOf(str(data, "order_id"), str(b, "order_id")),
-		PaymentID: firstOf(str(data, "payment_id"), func() string {
-			if id := str(data, "id"); strings.HasPrefix(id, "pay_") {
-				return id
-			}
-			return ""
-		}()),
-		FailureReason: str(data, "failure_reason"),
-	}
-	if md, ok := data["metadata"].(map[string]any); ok && ev.OrderID == "" {
-		ev.OrderID = str(md, "order_id")
-	}
-	if a, ok := data["amount_paise"].(float64); ok {
-		v := int32(a)
-		ev.AmountPaise = &v
-	}
-	if ev.EventID == "" {
-		h := sha256.Sum256(raw)
-		ev.EventID = hex.EncodeToString(h[:])
-	}
-	return ev, nil
-}
-
-func firstOf(xs ...string) string {
-	for _, x := range xs {
-		if x != "" {
-			return x
-		}
-	}
-	return ""
 }

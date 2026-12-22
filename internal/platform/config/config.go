@@ -140,7 +140,7 @@ func Load() Config {
 		CheckoutDBPool:       int32(integer("CHECKOUT_DB_POOL", 40)),
 		CheckoutSettleDBPool: int32(integer("CHECKOUT_SETTLE_DB_POOL", 30)),
 		PaymentAPIKey:        str("PAYMENT_API_KEY", "sk_test_blinkut"),
-		DeclineRate:          num("PAYMENT_DECLINE_RATE", 0.05),
+		DeclineRate:          num("PAYMENT_DECLINE_RATE", 0),
 		DropRate:             num("PAYMENT_DROP_RATE", 0.1),
 		DuplicateRate:        num("PAYMENT_DUPLICATE_RATE", 0.1),
 		PaymentMinDelay:      ms("PAYMENT_MIN_DELAY_MS", 200),

@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -276,6 +277,19 @@ func asString(v any) string {
 	return ""
 }
 
+// asWhole accepts a whole number >= 0, also when it arrives as a string.
+func asWhole(v any) (int, bool) {
+	f, ok := v.(float64)
+	if str, isText := v.(string); isText {
+		n, err := strconv.ParseFloat(strings.TrimSpace(str), 64)
+		f, ok = n, err == nil
+	}
+	if !ok || f != math.Trunc(f) || f < 0 || f > math.MaxInt32 {
+		return 0, false
+	}
+	return int(f), true
+}
+
 func asQty(v any) (int, bool) {
 	if v == nil {
 		return 1, true
@@ -485,15 +499,15 @@ func (s *Service) evalSetup(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	storeID, productID := asString(in["store_id"]), asString(in["product_id"])
-	stock, ok := in["stock"].(float64)
-	if storeID == "" || productID == "" || !ok || stock < 0 || stock != math.Trunc(stock) {
-		return apperr.BadRequest("store_id, product_id, stock required")
+	stock, ok := asWhole(in["stock"])
+	if storeID == "" || productID == "" || !ok {
+		return apperr.BadRequest("store_id, product_id and stock (a whole number >= 0) are required")
 	}
-	users := 0
-	if u, ok := in["users"].(float64); ok {
-		users = int(math.Max(0, math.Min(20000, u)))
+	users, ok := evalUsers(in["users"])
+	if !ok {
+		return apperr.BadRequest("users must be a number of buyers or a list of user ids")
 	}
-	seed := map[string]any{"store_id": storeID, "product_id": productID, "stock": int(stock)}
+	seed := map[string]any{"store_id": storeID, "product_id": productID, "stock": stock}
 	for _, k := range []string{"price_paise", "name", "is_flash", "lat", "lng"} {
 		if v, ok := in[k]; ok {
 			seed[k] = v
@@ -510,6 +524,15 @@ func (s *Service) evalSetup(w http.ResponseWriter, r *http.Request) error {
 	// Fresh run: clear the sold-out hint and the SKU's waiting room.
 	sku := storeID + ":" + productID
 	s.rdb.Del(ctx, "soldout:"+sku, "wr:"+sku+":seq", "wr:"+sku+":served", "wr:"+sku+":ts")
+	if _, named := in["users"].([]any); named { // the same people may return: their old queue tickets are void
+		for chunk := range slices.Chunk(users, 1000) {
+			keys := make([]string, len(chunk))
+			for i, id := range chunk {
+				keys[i] = "wr:" + sku + ":t:" + id
+			}
+			s.rdb.Del(ctx, keys...)
+		}
+	}
 	if f, ok := in["is_flash"].(bool); ok && !f {
 		s.rdb.SAdd(ctx, "flash:products:off", productID)
 	} else {
@@ -518,18 +541,49 @@ func (s *Service) evalSetup(w http.ResponseWriter, r *http.Request) error {
 	s.mu.Lock()
 	delete(s.flashCache, productID)
 	s.mu.Unlock()
-	run := uuid.NewString()[:8]
-	out := make([]map[string]string, users)
-	for i := range out {
-		id := "u_" + run + "_" + strconv.Itoa(i+1)
+	out := make([]map[string]string, len(users))
+	for i, id := range users {
 		tok, err := s.auth.IssueUser(id, "customer", 12*time.Hour)
 		if err != nil {
 			return err
 		}
 		out[i] = map[string]string{"id": id, "token": tok}
 	}
-	s.log.InfoContext(ctx, "eval setup complete", "event", "eval_setup", "store_id", storeID, "product_id", productID, "stock", int(stock), "users", users, "ship", true)
-	return httpx.JSON(w, 200, map[string]any{"store_id": storeID, "product_id": productID, "stock": int(stock), "users": out})
+	s.log.InfoContext(ctx, "eval setup complete", "event", "eval_setup", "store_id", storeID, "product_id", productID, "stock", stock, "users", len(users), "ship", true)
+	return httpx.JSON(w, 200, map[string]any{"store_id": storeID, "product_id": productID, "stock": stock, "users": out})
+}
+
+const maxEvalUsers = 20000
+
+// evalUsers reads "users" of the setup hook: how many buyers to create, or the ids to use
+// (["a", "b"] or [{"id": "a"}]). Missing means none.
+func evalUsers(v any) ([]string, bool) {
+	if v == nil {
+		return nil, true
+	}
+	if list, isList := v.([]any); isList {
+		ids := make([]string, 0, len(list))
+		for _, x := range list {
+			if m, isObject := x.(map[string]any); isObject {
+				x = m["id"]
+			}
+			id := asString(x)
+			if id == "" || len(id) > 100 || len(ids) == maxEvalUsers {
+				return nil, false
+			}
+			ids = append(ids, id)
+		}
+		return ids, true
+	}
+	n, ok := asWhole(v)
+	if !ok {
+		return nil, false
+	}
+	run, ids := uuid.NewString()[:8], make([]string, min(n, maxEvalUsers))
+	for i := range ids {
+		ids[i] = "u_" + run + "_" + strconv.Itoa(i+1)
+	}
+	return ids, true
 }
 
 func (s *Service) evalStats(w http.ResponseWriter, r *http.Request) error {

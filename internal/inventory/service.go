@@ -195,6 +195,9 @@ func (s *Service) reserveNearest(w http.ResponseWriter, r *http.Request) error {
 	if in.Qty != nil {
 		qty = *in.Qty
 	}
+	if qty < 1 || qty > 10 {
+		return apperr.BadRequest("qty must be an integer 1..10")
+	}
 	userID, err := s.user(r)
 	if err != nil {
 		return err
