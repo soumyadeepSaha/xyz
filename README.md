@@ -33,6 +33,10 @@
 > **All 23 diagrams on one page** (components, deployment, classes, tables, sequences, flowcharts, states):
 > [docs/DIAGRAMS.md](docs/DIAGRAMS.md)
 
+![The front page after a sale: 500 people wanted 50 boxes, exactly 50 got one](docs/images/front-page.png)
+
+*The front page: anybody can run a sale, try to cheat it, follow one order and break payments, with buttons.*
+
 **Live site:** not up yet. [Setup](#setup) has the one command that starts it.
 
 ## Contents
@@ -347,6 +351,7 @@ the site's own key (`DEMO_TOKEN`), so that visitors cannot do it.
 
 ## Check a deployment
 ```bash
+curl https://<your-url>/ready         # "ready" once every service answers; /health only says the gateway runs
 blinkut verify https://<your-url>    # 23 checks: 300 buyers for 50 units, double tap, decline, forged and lost webhooks, bonuses…
 make rehearsal                       # before deploying: one process, 100 DB connections, public port only
 BASE_URL=https://<your-url> DEMO_TOKEN=<token> blinkut incident payment   # break payments for 45 s, then ask the AI why
@@ -437,6 +442,7 @@ Mistakes in AI-written code that testing caught:
 | 23 Dec | the assistant counted the provider's recovery as a failure | recoveries and unrelated errors no longer count |
 | 23 Dec | seeding a product again made old sales look like oversold units | each seeding starts a new round |
 | 23 Dec | following one order read the whole log and could time out | followed orders have their own small log |
+| 23 Dec | right after a deployment the site called itself healthy while checkout was still starting | `/ready` waits for every service, and all scripts wait for it |
 
 ## Configuration
 See `.env.example`. Notable: `EVAL_ENABLED` (test hooks), `PAYMENT_WEBHOOK_SECRET` (default `whsec_aiopen_r2_test`),
