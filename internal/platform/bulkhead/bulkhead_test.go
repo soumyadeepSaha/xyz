@@ -50,3 +50,28 @@ func TestCapsConcurrencyAndSheds(t *testing.T) {
 		t.Fatalf("ok=%d shed=%d, want 4/4", ok.Load(), shed.Load())
 	}
 }
+
+func TestFullLineIsVisibleBeforeJoiningIt(t *testing.T) {
+	b := New(1, 1, time.Second)
+	if b.Full("k") {
+		t.Fatal("an unused key cannot be full")
+	}
+	release, waiting := make(chan struct{}), make(chan error, 2)
+	for range 2 { // one runs, one waits
+		go func() { waiting <- b.Do(context.Background(), "k", func() error { <-release; return nil }) }()
+	}
+	for end := time.Now().Add(time.Second); !b.Full("k") && time.Now().Before(end); time.Sleep(time.Millisecond) {
+	}
+	if !b.Full("k") || b.Full("other") {
+		t.Fatalf("full: k=%v other=%v, want true and false", b.Full("k"), b.Full("other"))
+	}
+	close(release)
+	for range 2 {
+		if err := <-waiting; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if b.Full("k") {
+		t.Fatal("still full after everybody left")
+	}
+}

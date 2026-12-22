@@ -127,7 +127,7 @@ func (c *Client) httpClient(target, lane string) *http.Client {
 	defer c.mu.Unlock()
 	hc, ok := c.clients[k]
 	if !ok {
-		conns := 512
+		conns := 2048 // more than the gateway lets in at once, so nobody waits for a socket while the clock runs
 		if lane != "" {
 			conns = 128
 		}

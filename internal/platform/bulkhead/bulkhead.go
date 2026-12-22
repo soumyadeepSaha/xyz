@@ -68,6 +68,14 @@ func (b *Keyed) Do(ctx context.Context, key string, fn func() error) error {
 	return fn()
 }
 
+// Full reports whether the key's queue is full, so a caller can be refused before any other work is done for it.
+func (b *Keyed) Full(key string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	s, ok := b.slots[key]
+	return ok && s.waiting >= b.maxQueue
+}
+
 // Queued returns the number of callers currently waiting across all keys.
 func (b *Keyed) Queued() int {
 	b.mu.Lock()

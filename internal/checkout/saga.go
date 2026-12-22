@@ -71,7 +71,7 @@ type Outcome struct {
 type Saga struct {
 	cfg    config.Config
 	pool   *pgxpool.Pool // API pool: POST /checkout and reads
-	settle *pgxpool.Pool // settlement pool: webhooks + recovery (bulkhead: a webhook storm can't starve checkouts)
+	settle *pgxpool.Pool // settlement pool: webhooks + recovery (bulkhead: neither side can take the other's connections)
 	q      *checkoutdb.Queries
 	inv    *httpx.Client
 	pay    *PayClient
@@ -190,9 +190,16 @@ func (s *Saga) Start(ctx context.Context, userID string, reservationID uuid.UUID
 	case res.Status == 404:
 		return 0, Order{}, apperr.NotFound("reservation not found")
 	case res.Status == 409:
-		// Another checkout (different key) won the race for this reservation: return its order.
-		if o, err := s.q.GetOrderByReservation(ctx, checkoutdb.GetOrderByReservationParams{ReservationID: reservationID}); err == nil && o.UserID == userID {
-			return 200, o, nil
+		// Another checkout (different key) won the race for this reservation: return its order. The hold comes just
+		// before the order is written, so give the winner a moment.
+		for range 10 {
+			if o, err := s.q.GetOrderByReservation(ctx, checkoutdb.GetOrderByReservationParams{ReservationID: reservationID}); err == nil && o.UserID == userID {
+				return 200, o, nil
+			}
+			if !strings.Contains(string(res.Body), "held_by_other_order") {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
 		}
 		var e apperr.Error
 		_ = json.Unmarshal(res.Body, &e)

@@ -44,6 +44,8 @@ type Service struct {
 	log      *slog.Logger
 	m        *metrics.Registry
 	inflight atomic.Int64
+	busy     atomic.Int64 // until this time (unix ms) checkout said it is full: refuse here, at a tenth of the cost
+	page     []byte       // the front page, rendered once
 
 	mu          sync.Mutex
 	lastCatalog map[string]*httpx.Result
@@ -338,6 +340,9 @@ func (s *Service) reserve(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if res.Status == 429 {
+		s.shed("inventory_busy")
+	}
 	return httpx.Forward(w, res, created)
 }
 
@@ -376,6 +381,10 @@ func (s *Service) checkout(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if time.Now().UnixMilli() < s.busy.Load() {
+		s.shed("checkout_busy")
+		return apperr.TooMany(2, "checkout_busy")
+	}
 	if err := s.rateLimit(r.Context(), "user:"+u.ID+":checkout", s.cfg.UserRPS, s.cfg.UserBurst, "user"); err != nil {
 		return err
 	}
@@ -395,9 +404,13 @@ func (s *Service) checkout(w http.ResponseWriter, r *http.Request) error {
 		hdr["X-Simulate-Payment"] = sim
 	}
 	res, err := s.call(r.Context(), "checkout", "POST", "/internal/checkout", nil,
-		httpx.CallOpts{UserID: u.ID, Timeout: 8 * time.Second, RawBody: body, Headers: hdr})
+		httpx.CallOpts{UserID: u.ID, Timeout: 10 * time.Second, RawBody: body, Headers: hdr}) // checkout queues for up to 5 s
 	if err != nil {
 		return err
+	}
+	if res.Status == 429 {
+		s.shed("checkout_busy")
+		s.busy.Store(time.Now().Add(200 * time.Millisecond).UnixMilli())
 	}
 	return httpx.Forward(w, res, created)
 }
@@ -427,7 +440,8 @@ func (s *Service) webhook(w http.ResponseWriter, r *http.Request) error {
 	if sig == "" {
 		return apperr.New(400, "invalid_signature", "missing X-Signature")
 	}
-	res, err := s.call(r.Context(), "checkout", "POST", "/internal/payments/webhook", nil,
+	// Not tied to the provider's connection: if it hangs up, checkout still finishes what it started.
+	res, err := s.call(context.WithoutCancel(r.Context()), "checkout", "POST", "/internal/payments/webhook", nil,
 		httpx.CallOpts{RawBody: httpx.Body(r), Timeout: 10 * time.Second, Lane: "webhook", Headers: map[string]string{"X-Signature": sig}})
 	if err != nil {
 		return err

@@ -15,10 +15,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/soumyadeepSaha/xyz/internal/checkout/checkoutdb"
 	"github.com/soumyadeepSaha/xyz/internal/platform/apperr"
 	"github.com/soumyadeepSaha/xyz/internal/platform/auth"
+	"github.com/soumyadeepSaha/xyz/internal/platform/bulkhead"
 	"github.com/soumyadeepSaha/xyz/internal/platform/config"
 	"github.com/soumyadeepSaha/xyz/internal/platform/events"
 	"github.com/soumyadeepSaha/xyz/internal/platform/httpx"
@@ -42,6 +44,9 @@ type Service struct {
 	relay  *events.Relay
 	log    *slog.Logger
 	m      *metrics.Registry
+
+	slots    *bulkhead.Keyed    // new checkouts: only a few run at once, so settling paid orders is never crowded out
+	settling singleflight.Group // webhook events being settled right now, by event id
 }
 
 func New(cfg config.Config, pool, settle *pgxpool.Pool, rdb *redis.Client, a *auth.Authority) *Service {
@@ -54,6 +59,7 @@ func New(cfg config.Config, pool, settle *pgxpool.Pool, rdb *redis.Client, a *au
 		server: httpx.NewServer("checkout", log, m, a, true),
 		relay:  &events.Relay{Pool: pool, Redis: rdb, Schema: "checkout", Partitions: cfg.Partitions, Keep: cfg.StreamKeep, MaxBehind: cfg.StreamMaxBehind, Log: log, Metrics: m},
 	}
+	s.slots = bulkhead.New(cfg.CheckoutConcurrency, cfg.CheckoutQueue, 5*time.Second)
 	s.server.LogSample = cfg.HTTPLogSample
 	s.server.Handle("POST /internal/checkout", s.checkout)
 	s.server.Handle("GET /internal/orders/{id}", s.getOrder)
@@ -115,62 +121,78 @@ func (s *Service) checkout(w http.ResponseWriter, r *http.Request) error {
 		return apperr.BadRequest("reservation_id must be a UUID")
 	}
 	hash := RequestHash(rid.String())
-
-	// Claim the key: exactly one request per (user, key) proceeds; the rest replay or wait.
-	claim := func() (bool, error) {
-		n, err := s.q.ClaimIdempotencyKey(ctx, checkoutdb.ClaimIdempotencyKeyParams{UserID: userID, IdemKey: key, RequestHash: hash})
-		return n == 1, err
+	if s.slots.Full("checkout") { // refuse before doing any work: turning someone away must stay cheap
+		s.idem("refused_busy")
+		return apperr.TooMany(2, "checkout_busy")
 	}
-	won, err := claim()
-	if err != nil {
-		return err
-	}
-	if !won {
-		for i := 0; i < 40; i++ {
-			row, err := s.q.GetIdempotencyKey(ctx, checkoutdb.GetIdempotencyKeyParams{UserID: userID, IdemKey: key})
-			if store.IsNoRows(err) {
-				break // previous attempt failed transiently and released the key
-			}
-			if err != nil {
-				return err
-			}
-			if row.RequestHash != hash {
-				s.idem("mismatch")
-				return apperr.New(422, "idempotency_key_reused", "Idempotency-Key was already used with a different request")
-			}
-			if row.StatusCode != nil {
-				s.idem("replayed")
-				w.Header().Set("Idempotent-Replayed", "true")
-				var prev struct {
-					ID string `json:"id"`
-				}
-				if json.Unmarshal(row.Response, &prev) == nil {
-					if oid, err := uuid.Parse(prev.ID); err == nil {
-						if o, _ := s.saga.GetOrder(ctx, oid, userID); o != nil {
-							return httpx.JSON(w, int(*row.StatusCode), View(*o)) // refreshed status
-						}
-					}
-				}
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(int(*row.StatusCode))
-				_, err := w.Write(row.Response)
-				return err
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		if won, err = claim(); err != nil {
+	// Two rounds: when a twin request takes the key first, or gives it up again, look once more.
+	for range 2 {
+		if answered, err := s.replay(ctx, w, userID, key, hash); answered || err != nil {
 			return err
 		}
-		if !won {
-			s.idem("in_progress")
-			e := apperr.Conflict("request_in_progress", "a request with this Idempotency-Key is still in progress")
-			e.Headers = map[string]string{"Retry-After": "1"}
-			return e
+		claimed := false
+		err := s.slots.Do(ctx, "checkout", func() error {
+			n, err := s.q.ClaimIdempotencyKey(ctx, checkoutdb.ClaimIdempotencyKeyParams{UserID: userID, IdemKey: key, RequestHash: hash})
+			if claimed = n == 1; err != nil || !claimed {
+				return err
+			}
+			return s.start(ctx, w, userID, key, rid, r.Header.Get("X-Simulate-Payment"))
+		})
+		if claimed || err != nil {
+			return err
 		}
 	}
-	s.idem("new")
+	return s.inProgress()
+}
 
-	status, order, err := s.saga.Start(ctx, userID, rid, r.Header.Get("X-Simulate-Payment"))
+func (s *Service) inProgress() error {
+	s.idem("in_progress")
+	e := apperr.Conflict("request_in_progress", "a request with this Idempotency-Key is still in progress")
+	e.Headers = map[string]string{"Retry-After": "1"}
+	return e
+}
+
+// replay answers a request whose key is known with the first request's result, waiting for it if that request is
+// still running. It returns false when the key is free.
+func (s *Service) replay(ctx context.Context, w http.ResponseWriter, userID, key, hash string) (bool, error) {
+	for range 40 {
+		row, err := s.q.GetIdempotencyKey(ctx, checkoutdb.GetIdempotencyKeyParams{UserID: userID, IdemKey: key})
+		if store.IsNoRows(err) {
+			return false, nil
+		}
+		if err != nil {
+			return true, err
+		}
+		if row.RequestHash != hash {
+			s.idem("mismatch")
+			return true, apperr.New(422, "idempotency_key_reused", "Idempotency-Key was already used with a different request")
+		}
+		if row.StatusCode != nil {
+			s.idem("replayed")
+			w.Header().Set("Idempotent-Replayed", "true")
+			var prev struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(row.Response, &prev) == nil {
+				if oid, err := uuid.Parse(prev.ID); err == nil {
+					if o, _ := s.saga.GetOrder(ctx, oid, userID); o != nil {
+						return true, httpx.JSON(w, int(*row.StatusCode), View(*o)) // refreshed status
+					}
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(int(*row.StatusCode))
+			_, err := w.Write(row.Response)
+			return true, err
+		}
+	}
+	return true, s.inProgress()
+}
+
+// start runs the saga for a freshly claimed key and stores the answer under it.
+func (s *Service) start(ctx context.Context, w http.ResponseWriter, userID, key string, rid uuid.UUID, simulate string) error {
+	s.idem("new")
+	status, order, err := s.saga.Start(ctx, userID, rid, simulate)
 	if err != nil {
 		var ae *apperr.Error
 		if errors.As(err, &ae) && ae.Status >= 400 && ae.Status < 500 && ae.Status != 429 {
@@ -238,10 +260,16 @@ func (s *Service) webhook(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return apperr.BadRequest("unparseable webhook")
 	}
-	out, err := s.saga.OnWebhook(r.Context(), ev)
+	// The provider may hang up while we work. Finish anyway: its next delivery then finds the event done, instead of
+	// starting the same work again, which is how a busy minute turns into a storm of repeats. A delivery that
+	// arrives in the meantime shares this one's result.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Second)
+	defer cancel()
+	res, err, _ := s.settling.Do(ev.EventID, func() (any, error) { return s.saga.OnWebhook(ctx, ev) })
 	if err != nil {
 		return err
 	}
+	out := res.(Outcome)
 	counter.WithLabelValues(out.Outcome).Inc()
 	s.log.InfoContext(r.Context(), "payment webhook processed", "event", "webhook_processed", "type", ev.Type, "event_id", ev.EventID, "order_id", ev.OrderID, "outcome", out.Outcome)
 	return httpx.JSON(w, 200, map[string]any{"received": true, "outcome": out.Outcome, "order": out.Order})

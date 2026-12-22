@@ -198,7 +198,7 @@ func (s *Server) Mux() *http.ServeMux { return s.mux }
 func (s *Server) Listen(port int) error {
 	s.srv = &http.Server{
 		Addr: ":" + strconv.Itoa(port), Handler: s.mux,
-		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 75 * time.Second, IdleTimeout: 90 * time.Second,
+		ReadHeaderTimeout: 15 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 75 * time.Second, IdleTimeout: 90 * time.Second,
 	}
 	s.Log.Info("listening", "port", port)
 	if err := s.srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

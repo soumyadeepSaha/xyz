@@ -156,8 +156,9 @@ func prepareDB(ctx context.Context, url string) (int32, error) {
 
 // FitPools shrinks the pools of the services running in this process, in proportion, so together they never
 // ask for more than budget connections. Without it SERVICE=all wants 145 connections, more than a small hosted
-// Postgres allows (typically 100), and a spike fails with "too many clients". The per-SKU bulkhead shrinks with
-// the inventory pool so one hot SKU still cannot take every inventory connection. It returns the new total.
+// Postgres allows (typically 100), and a spike fails with "too many clients". It then sizes the bulkheads to the
+// pools, so that new work never takes every connection: holding, confirming and releasing stock always find one.
+// It returns the new total.
 func FitPools(cfg config.Config, names []string, budget int32) (config.Config, int32) {
 	var pools []*int32
 	for _, n := range names {
@@ -180,14 +181,15 @@ func FitPools(cfg config.Config, names []string, budget int32) (config.Config, i
 		}
 		return t
 	}
-	want := sum()
-	if budget <= 0 || want <= budget {
-		return cfg, want
+	if want := sum(); budget > 0 && want > budget {
+		for _, p := range pools {
+			*p = max(2, *p*budget/want)
+		}
 	}
-	for _, p := range pools {
-		*p = max(2, *p*budget/want)
-	}
-	cfg.PerSKUConcurrency = min(cfg.PerSKUConcurrency, max(1, int(cfg.InventoryDBPool)*3/5))
+	cfg.ReserveConcurrency = min(cfg.ReserveConcurrency, max(1, int(cfg.InventoryDBPool)*3/5))
+	cfg.PerSKUConcurrency = min(cfg.PerSKUConcurrency, max(1, cfg.ReserveConcurrency*2/3))
+	cfg.CheckoutConcurrency = min(cfg.CheckoutConcurrency, max(1, int(cfg.CheckoutDBPool)/2))
+	cfg.CheckoutQueue = min(cfg.CheckoutQueue, 25*cfg.CheckoutConcurrency) // a longer line would only time out
 	return cfg, sum()
 }
 

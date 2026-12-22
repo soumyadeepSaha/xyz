@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -31,8 +32,10 @@ type Service struct {
 	repo    *Repo
 	server  *httpx.Server
 	log     *slog.Logger
-	bulk    *bulkhead.Keyed
-	soldOut sync.Map // sku -> time.Time (short negative cache under a sold-out stampede)
+	bulk    *bulkhead.Keyed // reserves, per product: one hot product cannot crowd out the others
+	total   *bulkhead.Keyed // reserves, all products: they cannot crowd out holding, confirming and releasing
+	inside  atomic.Int64    // reserves running or waiting here, all products together
+	soldOut sync.Map        // sku -> time.Time (short negative cache under a sold-out stampede)
 	chaosMu sync.Mutex
 	chaos   struct {
 		latency   time.Duration
@@ -48,7 +51,9 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, a *auth.Autho
 	m := metrics.New("inventory")
 	s := &Service{
 		cfg: cfg, repo: NewRepo(pool), log: log, m: m,
-		bulk:   bulkhead.New(cfg.PerSKUConcurrency, cfg.PerSKUQueue, 2*time.Second),
+		// Both waits together are half of the gateway's 3 s timeout: a line that is too slow answers 429, not 503.
+		bulk:   bulkhead.New(cfg.PerSKUConcurrency, cfg.PerSKUQueue, time.Second),
+		total:  bulkhead.New(cfg.ReserveConcurrency, 2000, 500*time.Millisecond),
 		server: httpx.NewServer("inventory", log, m, a, true),
 		relay:  &events.Relay{Pool: pool, Redis: rdb, Schema: "inventory", Partitions: cfg.Partitions, Keep: cfg.StreamKeep, MaxBehind: cfg.StreamMaxBehind, Log: log, Metrics: m},
 	}
@@ -103,6 +108,16 @@ func (s *Service) user(r *http.Request) (string, error) {
 	return "", apperr.BadRequest("user context missing")
 }
 
+// admit runs a reserve inside both bulkheads, or answers 429 when they stay full. The line is limited per product
+// and in total, so that everyone in it can be served before the gateway stops waiting.
+func (s *Service) admit(ctx context.Context, sku string, reserve func() error) error {
+	defer s.inside.Add(-1)
+	if s.inside.Add(1) > int64(40*s.cfg.ReserveConcurrency) {
+		return apperr.TooMany(1, "backpressure")
+	}
+	return s.bulk.Do(ctx, sku, func() error { return s.total.Do(ctx, "reserve", reserve) })
+}
+
 func (s *Service) reserve(w http.ResponseWriter, r *http.Request) error {
 	var in reserveReq
 	if err := httpx.Decode(r, &in); err != nil {
@@ -129,7 +144,7 @@ func (s *Service) reserve(w http.ResponseWriter, r *http.Request) error {
 	}
 	var res ReserveResult
 	lat := s.m.Histogram("inventory_reserve_db_seconds", "Reserve statement latency", []float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1})
-	err = s.bulk.Do(r.Context(), key, func() error {
+	err = s.admit(r.Context(), key, func() error {
 		start := time.Now()
 		defer func() { lat.WithLabelValues().Observe(time.Since(start).Seconds()) }()
 		var e error
@@ -191,7 +206,7 @@ func (s *Service) reserveNearest(w http.ResponseWriter, r *http.Request) error {
 	// The candidate list is a hint; the conditional UPDATE is the arbiter, so try stores in distance order.
 	for _, c := range cands {
 		var res ReserveResult
-		err := s.bulk.Do(r.Context(), skuKey(c.StoreID, in.ProductID), func() error {
+		err := s.admit(r.Context(), skuKey(c.StoreID, in.ProductID), func() error {
 			var e error
 			res, e = s.repo.Reserve(r.Context(), ReserveInput{StoreID: c.StoreID, ProductID: in.ProductID, UserID: userID, Qty: int32(qty), TTL: s.cfg.ReservationTTL})
 			return e
@@ -441,7 +456,7 @@ func (s *Service) setChaos(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Service) sweep(ctx context.Context) {
 	expired := s.m.Counter("inventory_expired_total", "Reservations expired by TTL sweeper")
-	queued := s.m.Gauge("inventory_bulkhead_queued", "Requests queued in per-SKU bulkheads")
+	queued := s.m.Gauge("inventory_bulkhead_queued", "Reserves waiting for a bulkhead slot")
 	for ctx.Err() == nil {
 		n, err := s.repo.SweepExpired(ctx, 200)
 		if err != nil && ctx.Err() == nil {
@@ -452,7 +467,7 @@ func (s *Service) sweep(ctx context.Context) {
 			s.log.Info("expired reservations released", "event", "reservations_expired", "count", n)
 			s.soldOut.Range(func(k, _ any) bool { s.soldOut.Delete(k); return true })
 		}
-		queued.WithLabelValues().Set(float64(s.bulk.Queued()))
+		queued.WithLabelValues().Set(float64(s.bulk.Queued() + s.total.Queued()))
 		if n == 200 {
 			continue
 		}

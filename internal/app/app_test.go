@@ -7,7 +7,8 @@ import (
 )
 
 func pools() config.Config {
-	return config.Config{InventoryDBPool: 40, CatalogDBPool: 20, CheckoutDBPool: 40, CheckoutSettleDBPool: 30, NotificationDBPool: 10, OpsDBPool: 5, PerSKUConcurrency: 24}
+	return config.Config{InventoryDBPool: 40, CatalogDBPool: 20, CheckoutDBPool: 40, CheckoutSettleDBPool: 30, NotificationDBPool: 10, OpsDBPool: 5,
+		PerSKUConcurrency: 16, ReserveConcurrency: 24, CheckoutConcurrency: 16, CheckoutQueue: 400}
 }
 
 func TestFitPoolsStaysInsideSmallDatabase(t *testing.T) {
@@ -20,14 +21,20 @@ func TestFitPoolsStaysInsideSmallDatabase(t *testing.T) {
 			t.Fatalf("a pool shrank below 2: %+v", cfg)
 		}
 	}
-	if int32(cfg.PerSKUConcurrency) >= cfg.InventoryDBPool {
-		t.Fatalf("one SKU could take the whole inventory pool: bulkhead %d, pool %d", cfg.PerSKUConcurrency, cfg.InventoryDBPool)
+	if cfg.PerSKUConcurrency >= cfg.ReserveConcurrency || int32(cfg.ReserveConcurrency) >= cfg.InventoryDBPool {
+		t.Fatalf("new reserves could take the whole inventory pool: one product %d, all products %d, pool %d", cfg.PerSKUConcurrency, cfg.ReserveConcurrency, cfg.InventoryDBPool)
+	}
+	if int32(cfg.CheckoutConcurrency) >= cfg.CheckoutDBPool {
+		t.Fatalf("new checkouts could take the whole pool: %d of %d", cfg.CheckoutConcurrency, cfg.CheckoutDBPool)
+	}
+	if cfg.CheckoutQueue >= 400 {
+		t.Fatalf("a smaller server needs a shorter checkout line, got %d", cfg.CheckoutQueue)
 	}
 }
 
 func TestFitPoolsLeavesRoomyDatabaseAlone(t *testing.T) {
 	cfg, total := FitPools(pools(), All, 280)
-	if total != 145 || cfg.InventoryDBPool != 40 || cfg.PerSKUConcurrency != 24 {
+	if total != 145 || cfg.InventoryDBPool != 40 || cfg.PerSKUConcurrency != 16 || cfg.ReserveConcurrency != 24 || cfg.CheckoutConcurrency != 16 {
 		t.Fatalf("unexpected resize: total %d %+v", total, cfg)
 	}
 	// One service per process only counts its own pools.

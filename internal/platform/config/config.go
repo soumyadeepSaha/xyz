@@ -27,7 +27,9 @@ type Config struct {
 	MaxDeliveries                        int
 	LeaseTTL                             time.Duration
 	ReservationTTL, HoldGrace            time.Duration
-	PerSKUConcurrency, PerSKUQueue       int
+	PerSKUConcurrency, PerSKUQueue       int // reserves of one product running / waiting at once, per instance
+	ReserveConcurrency                   int // reserves of all products running at once: the rest of the pool is for paid orders
+	CheckoutConcurrency, CheckoutQueue   int // new checkouts running / waiting at once, so that paid orders settle first
 	SweepInterval                        time.Duration
 	InventoryDBPool                      int32
 	CatalogDBPool, NotificationDBPool    int32
@@ -120,8 +122,11 @@ func Load() Config {
 		LeaseTTL:             ms("PARTITION_LEASE_MS", 5000),
 		ReservationTTL:       sec("RESERVATION_TTL_SEC", 120),
 		HoldGrace:            sec("HOLD_GRACE_SEC", 60),
-		PerSKUConcurrency:    integer("PER_SKU_CONCURRENCY", 24),
+		PerSKUConcurrency:    integer("PER_SKU_CONCURRENCY", 16),
 		PerSKUQueue:          integer("PER_SKU_QUEUE", 400),
+		ReserveConcurrency:   integer("RESERVE_CONCURRENCY", 24),
+		CheckoutConcurrency:  integer("CHECKOUT_CONCURRENCY", 16),
+		CheckoutQueue:        integer("CHECKOUT_QUEUE", 400),
 		SweepInterval:        ms("SWEEP_INTERVAL_MS", 1000),
 		InventoryDBPool:      int32(integer("INVENTORY_DB_POOL", 40)),
 		RedisPool:            integer("REDIS_POOL", 256),
@@ -146,7 +151,7 @@ func Load() Config {
 		IPBurst:              num("IP_BURST", 4000),
 		FlashAdmitPerSec:     num("FLASH_ADMIT_PER_SEC", 800),
 		FlashAdmitBurst:      num("FLASH_ADMIT_BURST", 1600),
-		MaxInFlight:          int64(integer("GATEWAY_MAX_INFLIGHT", 4000)),
+		MaxInFlight:          int64(integer("GATEWAY_MAX_INFLIGHT", 2000)),
 		UpstreamTimeout:      ms("UPSTREAM_TIMEOUT_MS", 3000),
 		AnthropicKey:         str("ANTHROPIC_API_KEY", ""),
 		AnthropicModel:       str("ANTHROPIC_MODEL", "claude-sonnet-5-6"),
