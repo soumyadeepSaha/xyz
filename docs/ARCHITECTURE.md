@@ -177,11 +177,11 @@ consumer contract stay identical (see §7).
 
 ## 7. What breaks first at 10x (500k units, ~30k req/s at 8 PM)
 
-Measured in CI (see `loadtest/results/RESULTS.md`): the spike itself (Run A) is easy, with p95 under 12 ms at about 1.4k req/s.
+Measured in CI (see `loadtest/results/RESULTS.md`): the spike itself (Run A) runs at about 1,350 req/s with 0 errors and p95 under 0.4 s.
 Sustained full-saga traffic on one SKU (Run B) shows what saturates first, in order:
 
 1. **The hot stock row.** Every reserve/confirm/release for one (store, product) serialises on one row lock, held
-   until the commit's WAL flush. Measured in CI (Run B): ≈ 600 row transitions/s (~280 complete orders/s) on one
+   until the commit's WAL flush. Measured in CI (Run B): ≈ 430 row transitions/s (~210 complete orders/s) on one
    SKU before the per-SKU bulkhead starts shedding with 429. *Fix:* stock **buckets** — split a SKU's stock into K
    sub-rows (`bucket = hash(user) % K`, fall back to scanning siblings when one is empty); the conservation CHECK holds
    per bucket, so zero-oversell is preserved. Alternative: Redis Lua decrement as the admission gate with Postgres as

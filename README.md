@@ -12,7 +12,7 @@
 ![sqlc](https://img.shields.io/badge/sqlc-pgx%2Fv5-6E4AFF)
 ![goose](https://img.shields.io/badge/migrations-goose-555)
 ![oversell](https://img.shields.io/badge/oversell-0-brightgreen)
-![load](https://img.shields.io/badge/k6-1427_req%2Fs_·_p95_11.9ms-brightgreen)
+![load](https://img.shields.io/badge/k6-1350_req%2Fs_·_0_errors_in_the_spike-brightgreen)
 ![chaos](https://img.shields.io/badge/chaos_test-0_events_lost-brightgreen)
 
 </div>
@@ -23,9 +23,9 @@
 
 | Result (GitHub Actions, reproducible) | |
 |---|---|
-| Throughput, flash scenario | **1,427 req/s**, p95 **11.9 ms**, reserve p95 **4.8 ms**, error rate **0** |
+| Throughput, flash scenario | **1,350 req/s**, p95 **191–369 ms** over two runs, error rate **0** |
 | Units sold vs. stock | **2,000 / 2,000**, oversell **0** (audited from the DB, k6 threshold `== 0`) |
-| Full checkout run | ~280 orders/s; every order settled (CONFIRMED or FAILED, none stuck) |
+| Full checkout run, one hot product | ~210 orders/s; every order settled (CONFIRMED or FAILED, none stuck) |
 | Chaos: SIGKILL a consumer mid-flow | produced 1161 · applied 1161 · **lost 0** |
 | Race detector (`go test -race`) | whole suite, every push |
 | Deployment rehearsal | real image, 100-connection Postgres, public port only: 19 judge checks, a spike and 2 AI ops drills, every push |
