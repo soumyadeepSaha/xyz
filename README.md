@@ -23,11 +23,11 @@
 
 | Result (on a GitHub machine, repeated on every change) | |
 |---|---|
-| The brief's 3,000 requests a second on one product | **3,521 req/s** at the peak with browsing, p95 **142 ms**, **0 errors** |
+| The brief's 3,000 requests a second on one product | **3,270 to 3,521 req/s** at the peak with browsing, p95 **94 to 355 ms** over 5 runs, **0 errors** |
 | Units sold and stock | **2,000 of 2,000**, oversold **0**, counted in the database |
 | Orders for one product | about 100 to 200 a second depending on the machine, none lost or refunded |
 | An event consumer killed in the middle | **0 events lost** |
-| An inventory server killed in the middle of a sale | **0 oversold**, the sale goes on |
+| An inventory server killed in the middle of a sale | **0 oversold**, 0.025% of requests failed |
 | Every push | tests with the race detector, 23 judge checks, a spike, a crash and an AI ops drill |
 
 > **All 23 diagrams on one page** (components, deployment, classes, tables, sequences, flowcharts, states):
@@ -421,8 +421,8 @@ k6 run -e BASE_URL=… loadtest/flash-sale.js
 
 ## AI usage log
 
-This project was built with **Claude** (Anthropic), working as a coding agent. Commits it worked on carry a
-`Co-Authored-By: Claude` line.
+This project was built with **Claude** (Anthropic), working as a coding agent. The commits are in Soumyadeep's name; this
+log says who did what.
 
 | | |
 |---|---|

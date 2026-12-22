@@ -60,6 +60,19 @@ what breaks first at 10x; [ARCHITECTURE.md](../../ARCHITECTURE.md), section 9, h
 CONFIRMED (15,397) or FAILED (808 declined cards). None was refunded or left waiting.
 
 ## How much runs vary
-GitHub's machines differ. Nearly the same code confirmed about 103 orders a second on a slow one an hour and a half earlier and 206
-here, and the full profile's p95 was 94 ms then and 142 ms here. Oversold units and errors stayed at 0 in the full profile
-both times. Quote a range, not the best number.
+GitHub's machines differ, and every run shares its machine with the load generator. All runs on 23 December:
+
+| Run | Full: req/s at peak | Full: p95 | One product: orders/s | Errors (full) | Oversold |
+|---|---|---|---|---|---|
+| [51175419119](https://github.com/soumyadeepSaha/xyz/actions/runs/51175419119) | 3,501 | 94 ms | 103 | 0 | 0 |
+| [51191349944](https://github.com/soumyadeepSaha/xyz/actions/runs/51191349944) | 3,521 | 142 ms | 206 | 0 | 0 |
+| [51194998187](https://github.com/soumyadeepSaha/xyz/actions/runs/51194998187) | 3,515 | 143 ms | 195 | 0 | 0 |
+| [51197825603](https://github.com/soumyadeepSaha/xyz/actions/runs/51197825603) | 3,468 | 138 ms | 197 | 0 | 0 |
+| [51201455802](https://github.com/soumyadeepSaha/xyz/actions/runs/51201455802) | 3,270 | 355 ms | 148 | 0 | 0 |
+
+Quote the range, not the best run. Oversold units and errors in the full profile were 0 every time.
+
+## A server killed in the middle of a sale
+CI starts the live setup on a clean machine, sends 300 buyers a second and kills one of the two inventory copies with
+`kill -9`. In run [51201459628](https://github.com/soumyadeepSaha/xyz/actions/runs/51201459628) nothing was oversold, 0.025% of the requests failed, and the copy was back by
+the end. Before callers asked a second copy, 0.99% failed.
