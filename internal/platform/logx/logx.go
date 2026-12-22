@@ -1,5 +1,6 @@
 // Package logx provides structured JSON logging (log/slog) with correlation ids pulled from the context,
-// and ships warn/error (plus a sample of info) lines to the Redis stream `ops:logs` for the AI ops copilot.
+// and ships warn/error lines, plus every line of a sample of requests, to the Redis stream `ops:logs` for the AI
+// ops copilot.
 package logx
 
 import (
@@ -7,12 +8,12 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"math/rand/v2"
 	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/soumyadeepSaha/xyz/internal/platform/reqctx"
@@ -69,7 +70,7 @@ func (s *shipper) offer(line []byte) {
 	l := string(bytes.TrimSpace(line))
 	warn := strings.Contains(l, `"level":"WARN"`) || strings.Contains(l, `"level":"ERROR"`)
 	http5xx := strings.Contains(l, `"status":5`)
-	if !(warn || http5xx || strings.Contains(l, `"ship":true`) || rand.Float64() < sample) {
+	if !(warn || http5xx || strings.Contains(l, `"ship":true`) || reqctx.Sampled(correlationID(l), sample)) {
 		return
 	}
 	s.mu.Lock()
@@ -79,6 +80,16 @@ func (s *shipper) offer(line []byte) {
 	if full {
 		go s.flush()
 	}
+}
+
+// correlationID reads the id out of a JSON log line; a line without one gets a random id of its own.
+func correlationID(line string) string {
+	const key = `"correlation_id":"`
+	if i := strings.Index(line, key); i >= 0 {
+		id, _, _ := strings.Cut(line[i+len(key):], `"`)
+		return id
+	}
+	return uuid.NewString()
 }
 
 func (s *shipper) flush() {

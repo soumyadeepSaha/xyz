@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"strings"
@@ -39,6 +38,7 @@ type Server struct {
 	LogSample    float64
 	BodyLimit    int64
 	Before       []Middleware
+	AllowTrace   func(r *http.Request, id string) bool // may this caller have a request followed (reqctx.TracePrefix)? nil = yes
 	mux          *http.ServeMux
 	srv          *http.Server
 }
@@ -87,7 +87,10 @@ func (s *Server) Handle(pattern string, h Handler, opts ...Opt) {
 	s.mux.HandleFunc(pattern, func(rw http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		cid := r.Header.Get("X-Correlation-Id")
-		if cid == "" {
+		if !validID(cid) { // missing, or something a caller should not be able to write into our logs and events
+			cid = uuid.NewString()
+		}
+		if strings.HasPrefix(cid, reqctx.TracePrefix) && s.AllowTrace != nil && !s.AllowTrace(r, cid) {
 			cid = uuid.NewString()
 		}
 		ctx := reqctx.With(r.Context(), reqctx.Info{CorrelationID: cid})
@@ -108,9 +111,9 @@ func (s *Server) Handle(pattern string, h Handler, opts ...Opt) {
 		dur := time.Since(start)
 		s.Metrics.HTTPRequests.WithLabelValues(method, route, strconv.Itoa(status)).Inc()
 		s.Metrics.HTTPDuration.WithLabelValues(method, route, fmt.Sprintf("%dxx", status/100)).Observe(dur.Seconds())
-		// 5xx and unexpected 4xx always logged; expected outcomes (2xx/404/409/429) sampled.
+		// 5xx and unexpected 4xx always logged; expected outcomes (2xx/404/409/429) sampled by whole request.
 		expected := status < 400 || status == 404 || status == 409 || status == 429
-		if !expected || rand.Float64() < s.LogSample {
+		if !expected || reqctx.Sampled(cid, s.LogSample) {
 			lvl := slog.LevelInfo
 			if status >= 500 {
 				lvl = slog.LevelError
@@ -120,6 +123,19 @@ func (s *Server) Handle(pattern string, h Handler, opts ...Opt) {
 			s.Log.Log(r.Context(), lvl, "request completed", "kind", "http", "method", method, "route", route, "status", status, "duration_ms", dur.Milliseconds())
 		}
 	})
+}
+
+// validID accepts ids such as UUIDs and "evt_1": up to 100 letters, digits, "-", "_", "." or ":".
+func validID(id string) bool {
+	if id == "" || len(id) > 100 {
+		return false
+	}
+	for _, c := range id {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("-_.:", c)) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request, h Handler, o routeOpts) (err error) {
@@ -160,7 +176,7 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	var ae *apperr.Error
 	if !errors.As(err, &ae) {
 		s.Log.ErrorContext(r.Context(), "unhandled error", "kind", "unhandled", "err", err.Error())
-		ae = apperr.New(500, "internal_error", err.Error())
+		ae = apperr.New(500, "internal_error", "unexpected error; the logs explain it under this correlation_id")
 	}
 	for k, v := range ae.Headers {
 		w.Header().Set(k, v)

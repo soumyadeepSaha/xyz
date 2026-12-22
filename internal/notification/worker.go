@@ -67,7 +67,7 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, a *auth.Autho
 	log := logx.New("notification")
 	m := metrics.New("notification")
 	w := &Worker{cfg: cfg, pool: pool, log: log, m: m, server: httpx.NewServer("notification", log, m, a, false)}
-	w.consumer = &events.Consumer{Group: "notification", Topic: events.TopicOrders, Partitions: cfg.Partitions, LeaseTTL: cfg.LeaseTTL,
+	w.consumer = &events.Consumer{Group: "notification", Topic: events.TopicOrders, LogSample: cfg.HTTPLogSample, Partitions: cfg.Partitions, LeaseTTL: cfg.LeaseTTL,
 		MaxDeliveries: cfg.MaxDeliveries, Redis: rdb, Log: log, Metrics: m, Handler: w.handle}
 	return w
 }

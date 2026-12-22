@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
@@ -286,6 +287,7 @@ func (p *Mock) configure(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	p.mu.Lock()
+	before := p.knobs
 	cur, _ := json.Marshal(p.knobs)
 	merged := map[string]json.RawMessage{}
 	_ = json.Unmarshal(cur, &merged)
@@ -314,8 +316,27 @@ func (p *Mock) configure(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return apperr.BadRequest("invalid knobs")
 	}
-	p.log.WarnContext(r.Context(), "payment provider behaviour changed", "event", "payment_knobs_changed", "knobs", k, "ship", true)
+	p.log.WarnContext(r.Context(), "payment provider behaviour changed", "event", "payment_knobs_changed", "change", before.diff(k), "ship", true)
 	return httpx.JSON(w, 200, k)
+}
+
+// diff says what changed, for the "what changed?" part of an incident: "outage: false -> true".
+func (k Knobs) diff(next Knobs) string {
+	var out []string
+	add := func(name string, a, b any) {
+		if a != b {
+			out = append(out, fmt.Sprintf("%s: %v -> %v", name, a, b))
+		}
+	}
+	add("outage", k.Outage, next.Outage)
+	add("latency ms", k.LatencyMs, next.LatencyMs)
+	add("decline rate", k.DeclineRate, next.DeclineRate)
+	add("dropped webhooks", k.DropRate, next.DropRate)
+	add("duplicate webhooks", k.DuplicateRate, next.DuplicateRate)
+	if len(out) == 0 {
+		return "no change"
+	}
+	return strings.Join(out, ", ")
 }
 
 // ---------------------------------------------------------------- webhook delivery

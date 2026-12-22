@@ -23,3 +23,11 @@ SELECT win.service, win.metric, win.labels, win.avg_v::float8 AS avg_v, win.max_
 
 -- name: PruneMetrics :exec
 DELETE FROM ops.metric_points WHERE ts < now() - interval '24 hours';
+
+-- name: FailureMinutes :many
+-- The minutes in which a service answered with 5xx errors or orders expired unpaid, oldest first.
+SELECT DISTINCT date_trunc('minute', ts)::timestamptz AS minute
+  FROM ops.metric_points
+ WHERE ts >= @from_ts::timestamptz AND ts < @to_ts::timestamptz AND value >= @min_per_sec::float8
+   AND (metric = 'err5xx_rate' OR metric = 'checkout_orders_total' AND labels LIKE '%status=EXPIRED%')
+ ORDER BY 1;

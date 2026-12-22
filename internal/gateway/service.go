@@ -71,6 +71,7 @@ func New(cfg config.Config, rdb *redis.Client, a *auth.Authority) *Service {
 	}
 	s.client.Upstream = m.Histogram("upstream_request_seconds", "Service-to-service call latency (client side)", nil, "target", "code_class")
 	s.server.LogSample = cfg.HTTPLogSample
+	s.server.AllowTrace = s.allowTrace
 	s.server.BodyLimit = 128 << 10
 	s.routes()
 	return s
@@ -153,6 +154,24 @@ func (s *Service) clientIP(r *http.Request) string {
 	}
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
 	return host
+}
+
+// allowTrace lets a caller follow a few of its requests through every service (X-Correlation-Id: trace-...). A new
+// id costs a token and works for 50 requests, so nobody can crowd other lines out of the log this way.
+func (s *Service) allowTrace(r *http.Request, id string) bool {
+	key := "trace:" + id
+	n, err := s.rdb.Incr(r.Context(), key).Result()
+	if err != nil {
+		return false
+	}
+	if n == 1 {
+		s.rdb.Expire(r.Context(), key, 10*time.Minute)
+		if ok, _, _ := s.limiter.Take(r.Context(), "ip:"+s.clientIP(r)+":trace-id", 0.5, 10); !ok {
+			s.rdb.Set(r.Context(), key, 1000, 10*time.Minute) // refused now, refused later
+			return false
+		}
+	}
+	return n <= 50
 }
 
 func (s *Service) rateLimit(ctx context.Context, key string, rate, burst float64, reason string) error {
@@ -663,6 +682,9 @@ func (s *Service) dashboard(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Service) opsTrace(w http.ResponseWriter, r *http.Request) error {
 	if err := s.opsGuard(r); err != nil {
+		return err
+	}
+	if err := s.rateLimit(r.Context(), "ip:"+s.clientIP(r)+":trace", 1, 10, "trace_ip"); err != nil { // scans 6 hours of logs
 		return err
 	}
 	res, err := s.call(r.Context(), "ops-copilot", "GET", "/internal/trace/"+url.PathEscape(r.PathValue("id")), nil, httpx.CallOpts{})

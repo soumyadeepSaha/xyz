@@ -3,6 +3,9 @@ package reqctx
 
 import (
 	"context"
+	"hash/fnv"
+	"math"
+	"strings"
 
 	"github.com/google/uuid"
 )
@@ -52,4 +55,18 @@ func WithUser(ctx context.Context, userID string) context.Context {
 	}
 	i.UserID = userID
 	return With(ctx, i)
+}
+
+// TracePrefix marks a correlation id whose whole journey is always logged. The gateway limits who may use it.
+const TracePrefix = "trace-"
+
+// Sampled decides from the correlation id alone whether a request's routine log lines are kept. Every service
+// therefore makes the same choice, and a kept request can be followed from the gateway to the notification.
+func Sampled(correlationID string, rate float64) bool {
+	if strings.HasPrefix(correlationID, TracePrefix) {
+		return true
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(correlationID))
+	return float64(h.Sum32())/math.MaxUint32 < rate
 }

@@ -20,7 +20,7 @@ type LLM struct {
 }
 
 const systemPrompt = `You are the on-call AI ops copilot for Blinkut's flash-sale platform (services: gateway, inventory, checkout, catalog, payment-mock provider, notification; Redis Streams event bus with transactional outboxes; Postgres).
-Answer the engineer's question about an incident using ONLY the telemetry provided and tools. Be concrete: name the root cause, the first-error time, the peak, the blast radius (routes/orders) and evidence with numbers. Distinguish protective 429 shedding and 409 sold-out (expected) from genuine failures (5xx, timeouts). Give 2-4 actionable next steps. Times are UTC unless converted; the team is in %s. Under 250 words, markdown.`
+Answer the engineer's question about an incident using ONLY the telemetry provided and tools. Be concrete: name the root cause, the first-error time, the peak, the blast radius (routes/orders) and evidence with numbers. Distinguish protective 429 shedding and 409 sold-out (expected) from genuine failures (5xx, timeouts). Give 2-4 actionable next steps. Raw log times are UTC; write every time in the answer in %s. Under 250 words, markdown.`
 
 type content struct {
 	Type      string          `json:"type"`

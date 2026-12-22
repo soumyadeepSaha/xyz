@@ -70,6 +70,41 @@ func (q *Queries) CompareWindows(ctx context.Context, arg CompareWindowsParams) 
 	return items, nil
 }
 
+const failureMinutes = `-- name: FailureMinutes :many
+SELECT DISTINCT date_trunc('minute', ts)::timestamptz AS minute
+  FROM ops.metric_points
+ WHERE ts >= $1::timestamptz AND ts < $2::timestamptz AND value >= $3::float8
+   AND (metric = 'err5xx_rate' OR metric = 'checkout_orders_total' AND labels LIKE '%status=EXPIRED%')
+ ORDER BY 1
+`
+
+type FailureMinutesParams struct {
+	FromTs    time.Time `json:"from_ts"`
+	ToTs      time.Time `json:"to_ts"`
+	MinPerSec float64   `json:"min_per_sec"`
+}
+
+// The minutes in which a service answered with 5xx errors or orders expired unpaid, oldest first.
+func (q *Queries) FailureMinutes(ctx context.Context, arg FailureMinutesParams) ([]time.Time, error) {
+	rows, err := q.db.Query(ctx, failureMinutes, arg.FromTs, arg.ToTs, arg.MinPerSec)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []time.Time
+	for rows.Next() {
+		var minute time.Time
+		if err := rows.Scan(&minute); err != nil {
+			return nil, err
+		}
+		items = append(items, minute)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 type InsertMetricPointsParams struct {
 	Ts      time.Time `json:"ts"`
 	Service string    `json:"service"`

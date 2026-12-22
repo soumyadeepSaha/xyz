@@ -92,6 +92,8 @@ type Finding struct {
 	Confidence  float64  `json:"confidence"`
 	Evidence    []string `json:"evidence"`
 	Remediation []string `json:"remediation"`
+
+	failures []Signature // the log lines behind it: they date the first error and the peak
 }
 
 type Anomaly struct {
@@ -115,6 +117,7 @@ type Diagnosis struct {
 	Changes      []Change          `json:"changes"`
 	Pipeline     Pipeline          `json:"pipeline"`
 	SampleTraces []string          `json:"sample_traces"`
+	NearestSpike *Spike            `json:"nearest_spike,omitempty"` // set when nothing failed at the minute asked about
 	Mode         string            `json:"mode"`
 	ToolCalls    []ToolCall        `json:"tool_calls,omitempty"`
 }
@@ -134,6 +137,7 @@ func f2(n float64) string {
 // slow inventory, DB pool exhaustion, load spike + shedding, consumer failures).
 func Diagnose(ctx context.Context, q *opsdb.Queries, rdb *redis.Client, partitions int, tz, question string, now time.Time) (*Diagnosis, error) {
 	pw := ParseWindow(question, now, tz)
+	team := newTeamTime(tz)
 	lines, err := LogsInWindow(ctx, rdb, pw.Window, 50_000)
 	if err != nil {
 		return nil, err
@@ -177,12 +181,27 @@ func Diagnose(ctx context.Context, q *opsdb.Queries, rdb *redis.Client, partitio
 		}
 		return strings.Join(p, "; ")
 	}
-	changesBy := func(pred func(Change) bool) (out []string) {
-		for _, c := range changes {
-			if pred(c) {
-				d, _ := json.Marshal(c.Detail)
-				out = append(out, fmt.Sprintf("CHANGE at %s: %s %s — errors start right after this", c.TS, c.Msg, d))
+	// changesBy describes matching changes and how the first of these failures relates to them in time.
+	changesBy := func(failures []Signature, pred func(Change) bool) (out []string) {
+		first := time.Time{}
+		for _, f := range failures {
+			if t, err := time.Parse(time.RFC3339Nano, f.First); err == nil && (first.IsZero() || t.Before(first)) {
+				first = t
 			}
+		}
+		for _, c := range changes {
+			if !pred(c) {
+				continue
+			}
+			line := fmt.Sprintf("CHANGE at %s: %s", team.log(c.TS, "15:04:05 MST"), c.describe())
+			if at, err := time.Parse(time.RFC3339Nano, c.TS); err == nil && !first.IsZero() {
+				if gap := first.Sub(at); gap >= 0 {
+					line += fmt.Sprintf("; the first failure came %.1f s later", gap.Seconds())
+				} else {
+					line += fmt.Sprintf("; failures had already started %.0f s earlier", -gap.Seconds())
+				}
+			}
+			out = append(out, line)
 		}
 		return
 	}
@@ -199,14 +218,24 @@ func Diagnose(ctx context.Context, q *opsdb.Queries, rdb *redis.Client, partitio
 
 	var findings []Finding
 
+	// 0. Redis out of memory. Logs are shipped through Redis, so a full one is only visible in the metrics.
+	if mem := metric("redis", "memory_used_ratio", ""); len(mem) > 0 && mem[0].MaxV >= 0.97 {
+		ev := []string{fmt.Sprintf("Redis memory peaked at %.0f%% of its limit (%.0f%% before)", mem[0].MaxV*100, mem[0].BaseV*100)}
+		for _, c := range cmp {
+			if c.Metric == "outbox_backlog" && c.MaxV > 100 {
+				ev = append(ev, fmt.Sprintf("%s: %s events waiting in Postgres", c.Service, f2(c.MaxV)))
+			}
+		}
+		findings = append(findings, Finding{"Redis is full: it refuses writes, so events wait in Postgres and new payments cannot start", 0.96, ev,
+			[]string{"Give Redis more memory, or lower STREAM_KEEP_SEC and OPS_LOG_MAXLEN", "No event is lost: the outbox publishes them as soon as there is room", "Stock stays correct: it is decided in Postgres"}, nil})
+	}
+
 	// 1. Payment provider outage / degradation
 	paySigs, payN := filter(regexp.MustCompile(`payment-provider|provider_outage|payment_initiation_deferred|refund_failed|payment provider`))
-	payChanges := changesBy(func(c Change) bool { return c.Event == "payment_knobs_changed" })
+	payChanges := changesBy(paySigs, func(c Change) bool { return c.Event == "payment_knobs_changed" })
 	outage := false
 	for _, c := range changes {
-		if c.Event == "payment_knobs_changed" && strings.Contains(fmt.Sprint(c.Detail), "Outage:true") || strings.Contains(fmt.Sprint(c.Detail["knobs"]), "outage:true") {
-			outage = true
-		}
+		outage = outage || strings.Contains(c.describe(), "outage: false -> true")
 	}
 	pay5xx := metric("payment-mock", "err5xx_rate", "")
 	if payN > 0 || outage || (len(pay5xx) > 0 && pay5xx[0].AvgV > 0.1) {
@@ -222,13 +251,13 @@ func Diagnose(ctx context.Context, q *opsdb.Queries, rdb *redis.Client, partitio
 		if outage || len(payChanges) > 0 {
 			conf = 0.95
 		}
-		findings = append(findings, Finding{"Payment provider outage/degradation: payment creation or webhooks failing, so checkouts stall in PENDING_PAYMENT and the saga times out and compensates", conf, ev,
-			[]string{"Fail over / page the payment provider; keep the circuit breaker open to shed fast", "Saga recovery worker retries payment creation and releases holds on timeout — no stock is lost", "After recovery, check REFUNDED/EXPIRED counts and replay any DLQ entries"}})
+		findings = append(findings, Finding{"Payment provider outage: new payments and webhooks fail, so orders wait in PENDING_PAYMENT, and those still unpaid at the deadline expire and give their stock back", conf, ev,
+			[]string{"Call the payment provider, or switch to a second one", "Nothing to do for the orders: checkout retries every payment, and releases the stock of orders that run out of time", "Afterwards, check how many orders ended as EXPIRED or REFUNDED"}, paySigs})
 	}
 
 	// 2. Inventory slow / unavailable
 	invSigs, invN := filter(regexp.MustCompile(`target=inventory|^upstream_failure.*inventory|inventory_(hold|confirm|release)_(unavailable|failed)`))
-	invChanges := changesBy(func(c Change) bool { return c.Service == "inventory" })
+	invChanges := changesBy(invSigs, func(c Change) bool { return c.Event == "chaos_injected" })
 	invP95 := metric("inventory", "p95_ms", "")
 	bpSigs, bpN := filter(regexp.MustCompile(`backpressure`))
 	_ = bpSigs
@@ -248,7 +277,7 @@ func Diagnose(ctx context.Context, q *opsdb.Queries, rdb *redis.Client, partitio
 			conf = 0.85
 		}
 		findings = append(findings, Finding{"Inventory service slow or unavailable: checkout times out holding/confirming reservations (2 s budget) and returns 503s; the gateway/circuit breaker sheds the rest", conf, ev,
-			[]string{"Check inventory DB: row-lock contention on the hot SKU, pool saturation, slow queries", "Scale inventory replicas / raise PER_SKU_CONCURRENCY only if the DB has headroom", "Catalog keeps serving from its read model — browsing is unaffected"}})
+			[]string{"Check inventory DB: row-lock contention on the hot SKU, pool saturation, slow queries", "Scale inventory replicas / raise PER_SKU_CONCURRENCY only if the DB has headroom", "Browsing is unaffected: the catalog answers from its own copy"}, invSigs})
 	}
 
 	// 3. DB pool / statement timeouts
@@ -259,10 +288,10 @@ func Diagnose(ctx context.Context, q *opsdb.Queries, rdb *redis.Client, partitio
 			if i == 4 {
 				break
 			}
-			ev = append(ev, fmt.Sprintf("%s: %s x%d (first %s)", s.Service, s.Signature, s.Count, s.First))
+			ev = append(ev, fmt.Sprintf("%s: %s x%d (first %s)", s.Service, s.Signature, s.Count, team.log(s.First, "15:04:05 MST")))
 		}
 		findings = append(findings, Finding{"Database connection pool exhaustion / statement timeouts", 0.85, ev,
-			[]string{"Add PgBouncer (transaction mode) or raise pool size", "Lower per-SKU concurrency so one hot row cannot monopolise connections", "Look for long transactions holding locks (pg_stat_activity)"}})
+			[]string{"Add PgBouncer (transaction mode) or raise pool size", "Lower per-SKU concurrency so one hot row cannot monopolise connections", "Look for long transactions holding locks (pg_stat_activity)"}, dbSigs})
 	}
 
 	// 4. Load spike + deliberate shedding
@@ -278,12 +307,12 @@ func Diagnose(ctx context.Context, q *opsdb.Queries, rdb *redis.Client, partitio
 				ev = append(ev, fmt.Sprintf("shed %s: %s/s", s.Labels, f2(s.AvgV)))
 			}
 			findings = append(findings, Finding{"Traffic spike: request rate jumped and the gateway shed load (429 + Retry-After) by design — protective rejections, not failures", 0.7, ev,
-				[]string{"Raise FLASH_ADMIT_PER_SEC if inventory p95 has headroom", "Scale gateway replicas (stateless; limits live in Redis)"}})
+				[]string{"Raise FLASH_ADMIT_PER_SEC if inventory p95 has headroom", "Scale gateway replicas (stateless; limits live in Redis)"}, nil})
 		}
 	}
 
 	// 5. Event pipeline
-	dlqSigs, dlqN := filter(regexp.MustCompile(`consumer_dlq|consumer_retry`))
+	dlqSigs, dlqN := filter(regexp.MustCompile(`consumer_dlq|consumer_retry|outbox_relay_error|relay_paused`))
 	dlqDepth := int64(0)
 	for _, n := range pipe.DLQ {
 		dlqDepth += n
@@ -299,7 +328,7 @@ func Diagnose(ctx context.Context, q *opsdb.Queries, rdb *redis.Client, partitio
 		ev := append([]string{brief(dlqSigs, 3)}, backlog...)
 		ev = append(ev, "DLQ depth "+string(dj))
 		findings = append(findings, Finding{"Event pipeline degraded: consumer retries/dead-letters or outbox backlog (read model / notifications lagging)", 0.6, ev,
-			[]string{"Inspect `blinkut dlq list <group>`, fix, then `blinkut dlq replay <group>`", "Consumers are idempotent: replay is safe"}})
+			[]string{"Inspect `blinkut dlq list <group>`, fix, then `blinkut dlq replay <group>`", "Consumers are idempotent: replay is safe"}, dlqSigs})
 	}
 
 	// 6. Sold out (409s are expected business outcomes)
@@ -311,7 +340,7 @@ func Diagnose(ctx context.Context, q *opsdb.Queries, rdb *redis.Client, partitio
 			}
 		}
 		if len(so) > 0 {
-			findings = append(findings, Finding{"Flash stock sold out: 409s are correct business responses (no oversell), not errors", 0.5, so, []string{"Nothing to fix; see restock suggestions"}})
+			findings = append(findings, Finding{"Flash stock sold out: 409s are correct business responses (no oversell), not errors", 0.5, so, []string{"Nothing to fix; see restock suggestions"}, nil})
 		}
 	}
 	sort.SliceStable(findings, func(i, j int) bool { return findings[i].Confidence > findings[j].Confidence })
@@ -348,9 +377,14 @@ func Diagnose(ctx context.Context, q *opsdb.Queries, rdb *redis.Client, partitio
 	if len(top) > 8 {
 		top = top[:8]
 	}
+	// Date the incident by the leading cause's own log lines: other noise in the window would mislead.
+	dated := top
+	if len(findings) > 0 && len(findings[0].failures) > 0 {
+		dated = findings[0].failures
+	}
 	minutes := map[string]int{}
 	first := ""
-	for _, s := range top {
+	for _, s := range dated {
 		for m, c := range s.MinuteCounts {
 			minutes[m] += c
 		}
@@ -365,40 +399,32 @@ func Diagnose(ctx context.Context, q *opsdb.Queries, rdb *redis.Client, partitio
 		}
 	}
 
-	headline := "No significant errors found in that window"
+	headline := "No significant errors in that window"
+	if pw.Focus != nil {
+		headline = "Nothing failed at " + team.at(*pw.Focus, "15:04 MST")
+	}
 	if len(findings) > 0 {
 		headline = findings[0].Cause
 	} else if len(top) > 0 {
 		headline = "Errors present but no known pattern matched; dominant signature: " + top[0].Service + " " + top[0].Signature
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "**Window:** %s (%s → %s), compared with the 10 min before.\n\n", pw.Label, pw.Window.From.Format(time.RFC3339), pw.Window.To.Format(time.RFC3339))
+	fmt.Fprintf(&b, "**Window:** %s, compared with the %d minutes before.\n\n", team.span(pw.Window), int(pw.Baseline.To.Sub(pw.Baseline.From).Minutes()))
 	if focus != "" {
-		var parts []string
-		allQuiet := true
 		for _, c := range cmp {
-			if c.Service == focus && (c.Metric == "err5xx_rate" || c.Metric == "route_error_rate") {
-				label := c.Labels
-				if label == "" {
-					label = c.Metric
-				}
-				parts = append(parts, fmt.Sprintf("%s avg %s/s, peak %s/s (baseline %s/s)", label, f2(c.AvgV), f2(c.MaxV), f2(c.BaseV)))
-				if c.AvgV >= 0.05 {
-					allQuiet = false
-				}
+			if c.Service != focus || c.Metric != "err5xx_rate" {
+				continue
 			}
-		}
-		if len(parts) > 0 {
-			fmt.Fprintf(&b, "**%s error rate:** %s\n\n", focus, strings.Join(parts, "; "))
-			if focus == "checkout" && allQuiet && len(findings) > 0 {
-				b.WriteString("_Note: checkout HTTP 5xx did not rise — checkout degraded gracefully (orders accepted, payment deferred); the failures are in payment completion._\n\n")
+			fmt.Fprintf(&b, "**5xx errors from %s:** %s/s on average, %s/s at the peak, %s/s before.\n\n", focus, f2(c.AvgV), f2(c.MaxV), f2(c.BaseV))
+			if focus == "checkout" && c.MaxV < 0.05 && len(findings) > 0 {
+				b.WriteString("**So checkout itself stayed up:** it accepted the orders. What failed is a later step.\n\n")
 			}
 		}
 	}
 	if first != "" {
-		fmt.Fprintf(&b, "**First error:** %s", first)
+		fmt.Fprintf(&b, "**First error:** %s", team.log(first, "15:04:05 MST"))
 		if peak != "" {
-			fmt.Fprintf(&b, "; **peak minute:** %sZ (%d error lines)", peak, peakN)
+			fmt.Fprintf(&b, "; **peak minute:** %s (%d error lines)", team.log(peak+":00Z", "15:04"), peakN)
 		}
 		b.WriteString("\n\n")
 	}
@@ -417,7 +443,7 @@ func Diagnose(ctx context.Context, q *opsdb.Queries, rdb *redis.Client, partitio
 			if i == 5 {
 				break
 			}
-			fmt.Fprintf(&b, "- %s %s: %s\n", c.TS, c.Service, c.Msg)
+			fmt.Fprintf(&b, "- %s, %s: %s\n", team.log(c.TS, "15:04:05"), c.Service, c.describe())
 		}
 		b.WriteString("\n")
 	}
@@ -434,7 +460,7 @@ func Diagnose(ctx context.Context, q *opsdb.Queries, rdb *redis.Client, partitio
 			if i == 5 {
 				break
 			}
-			fmt.Fprintf(&b, "- %s: %s ×%d (%s–%s)\n", s.Service, s.Signature, s.Count, clock(s.First), clock(s.Last))
+			fmt.Fprintf(&b, "- %s: %s ×%d (%s–%s)\n", s.Service, s.Signature, s.Count, team.log(s.First, "15:04:05"), team.log(s.Last, "15:04:05"))
 		}
 		b.WriteString("\n")
 	}
@@ -454,18 +480,66 @@ func Diagnose(ctx context.Context, q *opsdb.Queries, rdb *redis.Client, partitio
 		}
 	}
 	if len(samples) > 0 {
-		b.WriteString("**Trace a failing request:** `" + strings.Join(samples, "`, `") + "` (GET /trace/<id>)\n")
+		b.WriteString("**Trace a failing request:** `" + strings.Join(samples, "`, `") + "` (open /api/ops/trace/<id>)\n")
+	}
+	var nearest *Spike
+	if len(findings) == 0 && len(top) == 0 && pw.Focus != nil {
+		if nearest, err = nearestSpike(ctx, q, *pw.Focus, now, team); err != nil {
+			return nil, err
+		}
+		if nearest != nil {
+			d, err := Diagnose(ctx, q, rdb, partitions, tz, nearest.Question, now)
+			if err != nil {
+				return nil, err
+			}
+			nearest.Cause = d.Headline
+			fmt.Fprintf(&b, "\n**The closest failures** were at %s: %s.\n\nAsk \"%s\" for the evidence.\n", nearest.At, nearest.Cause, nearest.Question)
+		} else {
+			b.WriteString("\nNo service failed in the last 24 hours, which is as far back as the metrics go.\n")
+		}
 	}
 	return &Diagnosis{
-		Question: question, Headline: headline, Answer: strings.TrimSpace(b.String()), Findings: findings, Signatures: top,
+		NearestSpike: nearest,
+		Question:     question, Headline: headline, Answer: strings.TrimSpace(b.String()), Findings: findings, Signatures: top,
 		Anomalies: anomalies, Changes: changes, Pipeline: pipe, SampleTraces: samples, Mode: "rules",
-		Window: map[string]string{"from": pw.Window.From.Format(time.RFC3339), "to": pw.Window.To.Format(time.RFC3339), "baseline_from": pw.Baseline.From.Format(time.RFC3339), "label": pw.Label},
+		Window: map[string]string{"from": pw.Window.From.Format(time.RFC3339), "to": pw.Window.To.Format(time.RFC3339), "baseline_from": pw.Baseline.From.Format(time.RFC3339), "label": pw.Label, "local": team.span(pw.Window)},
 	}, nil
 }
 
-func clock(ts string) string {
-	if len(ts) >= 19 {
-		return ts[11:19]
+// Spike points at the failures closest to a quiet minute somebody asked about.
+type Spike struct {
+	At       string `json:"at"`
+	Cause    string `json:"cause"`
+	Question string `json:"question"`
+}
+
+// nearestSpike finds the start of the failure period closest to focus within the metrics' 24 hours.
+func nearestSpike(ctx context.Context, q *opsdb.Queries, focus, now time.Time, team teamTime) (*Spike, error) {
+	minutes, err := q.FailureMinutes(ctx, opsdb.FailureMinutesParams{FromTs: now.Add(-24 * time.Hour), ToTs: now, MinPerSec: 0.2})
+	if err != nil {
+		return nil, err
 	}
-	return ts
+	at, ok := closestStart(minutes, focus)
+	if !ok {
+		return nil, nil
+	}
+	hhmm := team.at(at, "15:04")
+	return &Spike{At: team.at(at, "15:04 MST"), Question: "why did checkout errors spike at " + hhmm + "?"}, nil
+}
+
+// closestStart groups minutes (oldest first) into periods without a gap of more than two minutes and returns the
+// first minute of the period closest to focus.
+func closestStart(minutes []time.Time, focus time.Time) (best time.Time, ok bool) {
+	bestGap := time.Duration(math.MaxInt64)
+	for i := 0; i < len(minutes); {
+		j := i
+		for j+1 < len(minutes) && minutes[j+1].Sub(minutes[j]) <= 2*time.Minute {
+			j++
+		}
+		if gap := max(minutes[i].Sub(focus), focus.Sub(minutes[j]), 0); gap < bestGap {
+			best, bestGap, ok = minutes[i], gap, true
+		}
+		i = j + 1
+	}
+	return best, ok
 }

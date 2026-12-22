@@ -99,12 +99,13 @@ type snapshot struct {
 type Scraper struct {
 	Q        *opsdb.Queries
 	Services map[string]string
+	Redis    *redis.Client // its memory use is recorded too: a full Redis stops the event flow
 	HC       *http.Client
 	mu       sync.Mutex
 	prev     map[string]snapshot
 }
 
-var gauges = map[string]bool{"outbox_backlog": true, "gateway_inflight": true, "inventory_bulkhead_queued": true, "consumer_partitions_owned": true, "catalog_projection_lag_seconds": true}
+var gauges = map[string]bool{"outbox_backlog": true, "gateway_inflight": true, "inventory_bulkhead_queued": true, "consumer_partitions_owned": true, "catalog_projection_lag_seconds": true, "stream_events_behind": true}
 
 func (s *Scraper) ScrapeOnce(ctx context.Context) (int, error) {
 	if s.prev == nil {
@@ -196,11 +197,34 @@ func (s *Scraper) ScrapeOnce(ctx context.Context) (int, error) {
 		}(svc, base)
 	}
 	wg.Wait()
+	if s.Redis != nil {
+		if used, limit, err := redisMemory(ctx, s.Redis); err == nil && limit > 0 {
+			add("redis", "memory_used_ratio", "", used/limit)
+		}
+	}
 	if len(rows) == 0 {
 		return 0, nil
 	}
 	n, err := s.Q.InsertMetricPoints(ctx, rows)
 	return int(n), err
+}
+
+// redisMemory reads bytes in use and the configured limit (0 = no limit).
+func redisMemory(ctx context.Context, rdb *redis.Client) (used, limit float64, err error) {
+	info, err := rdb.Info(ctx, "memory").Result()
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, line := range strings.Split(info, "\r\n") {
+		k, v, _ := strings.Cut(line, ":")
+		switch k {
+		case "used_memory":
+			used, _ = strconv.ParseFloat(v, 64)
+		case "maxmemory":
+			limit, _ = strconv.ParseFloat(v, 64)
+		}
+	}
+	return used, limit, nil
 }
 
 func quantile(buckets map[float64]float64, q float64) (float64, bool) {
@@ -282,7 +306,7 @@ func LogsInWindow(ctx context.Context, rdb *redis.Client, w Window, max int64) (
 }
 
 // ChangeEvents are operational changes ("what changed?"): config flips, fault injection, deploys.
-var ChangeEvents = map[string]bool{"chaos_injected": true, "payment_knobs_changed": true, "deploy": true, "config_changed": true, "relay_leader_acquired": true, "read_model_rebuilt": true}
+var ChangeEvents = map[string]bool{"chaos_injected": true, "payment_knobs_changed": true, "payment_provider_recovered": true, "deploy": true, "config_changed": true, "relay_leader_acquired": true, "read_model_rebuilt": true}
 
 type Change struct {
 	TS      string         `json:"ts"`
@@ -290,6 +314,18 @@ type Change struct {
 	Event   string         `json:"event"`
 	Msg     string         `json:"msg"`
 	Detail  map[string]any `json:"detail"`
+}
+
+// describe is the change in words, with what exactly changed when the service logged it.
+func (c Change) describe() string {
+	if what, _ := c.Detail["change"].(string); what != "" {
+		return c.Msg + " (" + what + ")"
+	}
+	if len(c.Detail) == 0 {
+		return c.Msg
+	}
+	d, _ := json.Marshal(c.Detail)
+	return c.Msg + " " + string(d)
 }
 
 func Changes(lines []LogLine) []Change {
@@ -325,9 +361,11 @@ var (
 	uuidRe = regexp.MustCompile(`[0-9a-f]{8}-[0-9a-f-]{27}`)
 	payRe  = regexp.MustCompile(`pay_\w+`)
 	numRe  = regexp.MustCompile(`\d+`)
+	jsonRe = regexp.MustCompile(`(?s):?\s*\{.*$`) // a quoted response body adds nothing to a signature
 )
 
 func normalize(s string) string {
+	s = jsonRe.ReplaceAllString(s, "")
 	s = numRe.ReplaceAllString(payRe.ReplaceAllString(uuidRe.ReplaceAllString(s, "<uuid>"), "<pay>"), "<n>")
 	if len(s) > 160 {
 		s = s[:160]
@@ -431,6 +469,7 @@ type GroupStatus struct {
 type Pipeline struct {
 	ConsumerGroups map[string]*GroupStatus `json:"consumer_groups"`
 	DLQ            map[string]int64        `json:"dlq"`
+	RedisMemoryPct *float64                `json:"redis_memory_pct,omitempty"` // of its limit, when it has one
 }
 
 func PipelineStatus(ctx context.Context, rdb *redis.Client, partitions int) Pipeline {
@@ -452,6 +491,10 @@ func PipelineStatus(ctx context.Context, rdb *redis.Client, partitions int) Pipe
 		}
 	}
 	p.DLQ = events.DLQDepth(ctx, rdb, []string{"catalog", "notification"})
+	if used, limit, err := redisMemory(ctx, rdb); err == nil && limit > 0 {
+		pct := math.Round(used/limit*1000) / 10
+		p.RedisMemoryPct = &pct
+	}
 	return p
 }
 

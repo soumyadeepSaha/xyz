@@ -78,7 +78,7 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, a *auth.Autho
 	}
 	s.server.LogSample = cfg.HTTPLogSample
 	s.consumer = &events.Consumer{
-		Group: Consumer, Topic: events.TopicInventory, Partitions: cfg.Partitions, LeaseTTL: cfg.LeaseTTL, MaxDeliveries: cfg.MaxDeliveries,
+		Group: Consumer, Topic: events.TopicInventory, LogSample: cfg.HTTPLogSample, Partitions: cfg.Partitions, LeaseTTL: cfg.LeaseTTL, MaxDeliveries: cfg.MaxDeliveries,
 		Redis: rdb, Log: log, Metrics: m, Handler: s.handle,
 	}
 	s.server.Handle("GET /internal/stores/{storeId}/products", s.products)

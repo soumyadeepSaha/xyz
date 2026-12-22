@@ -42,7 +42,7 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, a *auth.Autho
 	s := &Service{
 		cfg: cfg, q: q, rdb: rdb, log: log, tools: tools,
 		server: httpx.NewServer("ops-copilot", log, m, a, true),
-		scraper: &Scraper{Q: q, HC: &http.Client{Timeout: 2 * time.Second}, Services: map[string]string{
+		scraper: &Scraper{Q: q, Redis: rdb, HC: &http.Client{Timeout: 2 * time.Second}, Services: map[string]string{
 			"gateway": "http://127.0.0.1:" + strconv.Itoa(cfg.Ports.Gateway), "inventory": cfg.URLs.Inventory, "checkout": cfg.URLs.Checkout,
 			"catalog": cfg.URLs.Catalog, "payment-mock": cfg.URLs.Payment, "notification": cfg.URLs.Notification,
 		}},

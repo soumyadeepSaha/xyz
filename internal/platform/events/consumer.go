@@ -30,6 +30,7 @@ type Consumer struct {
 	Log           *slog.Logger
 	Metrics       *metrics.Registry
 	Handler       func(ctx context.Context, e Envelope) error
+	LogSample     float64 // share of requests whose applied events are logged
 	// OnBatchRead is a chaos hook: called after a batch is read, before it is processed/acked.
 	OnBatchRead func(n int) error
 
@@ -112,6 +113,9 @@ func (c *Consumer) Run(ctx context.Context) error {
 				_ = c.Redis.XAck(ctx, stream, c.Group, m.ID).Err()
 				consumed.WithLabelValues(c.Group, e.Type, "ok").Inc()
 				e2e.WithLabelValues(c.Group).Observe(time.Since(e.OccurredAt).Seconds())
+				if reqctx.Sampled(e.CorrelationID, c.LogSample) {
+					c.Log.InfoContext(hctx, "event applied", "event", "event_applied", "group", c.Group, "type", e.Type, "event_id", e.EventID, "after_ms", time.Since(e.OccurredAt).Milliseconds())
+				}
 				return
 			}
 			if ctx.Err() != nil {
