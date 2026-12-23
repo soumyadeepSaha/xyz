@@ -14,6 +14,8 @@ services:
     region: singapore
     plan: free
     healthCheckPath: /health
+    buildFilter: # texts and tests do not need a new deployment
+      ignoredPaths: ["**/*.md", "docs/**", ".github/**", "loadtest/**", "deploy/**", "scripts/**"]
     envVars:
       - { key: SERVICE, value: all }
       - { key: EVAL_ENABLED, value: "true" }

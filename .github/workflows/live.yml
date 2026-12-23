@@ -1,0 +1,36 @@
+# Checks the live site from outside, the way a judge would: the 23 checks, then the load test in two sizes. The site runs on
+# a free server with a tenth of a CPU, so this measures that server; loadtest.yml measures the code on a bigger machine.
+name: live
+on:
+  workflow_dispatch:
+    inputs:
+      site: { description: "Address of the site", default: "https://blinkut-flash-sale-5c3a.onrender.com" }
+  push:
+    branches: [main]
+    paths: [".github/workflows/live.yml"]
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SITE: ${{ inputs.site || 'https://blinkut-flash-sale-5c3a.onrender.com' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - run: curl -sSL https://github.com/grafana/k6/releases/download/v0.54.0/k6-v0.54.0-linux-amd64.tar.gz | tar xz --strip-components=1 -C /usr/local/bin k6-v0.54.0-linux-amd64/k6
+      - name: let a deployment of the same push finish
+        if: github.event_name == 'push'
+        run: sleep 240
+      - name: wake the site up
+        run: |
+          for _ in $(seq 60); do curl -fsS -m 20 "$SITE/ready" && exit 0; sleep 3; done
+          exit 1
+      - name: the 23 checks
+        run: go run ./cmd/blinkut verify "$SITE"
+      - name: load test, 50 requests a second
+        run: k6 run -q --no-usage-report -e BASE_URL="$SITE" -e PEAK_RPS=40 -e BROWSE_RPS=10 -e STOCK=100 loadtest/flash-sale.js
+      - name: load test, 250 requests a second (more than this server can do quickly)
+        if: always()
+        continue-on-error: true
+        run: k6 run -q --no-usage-report -e BASE_URL="$SITE" loadtest/flash-sale.js
