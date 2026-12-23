@@ -37,7 +37,10 @@
 
 *The front page: anybody can run a sale, try to cheat it, follow one order and break payments, with buttons.*
 
-**Live site:** not up yet. [Setup](#setup) has the one command that starts it.
+**Live site:** <https://blinkut-flash-sale-5c3a.onrender.com> (after a quiet spell the first visit takes about a minute, because
+the free server has to wake up). Also there: [dashboard](https://blinkut-flash-sale-5c3a.onrender.com/dashboard) and
+[API docs](https://blinkut-flash-sale-5c3a.onrender.com/docs). It runs on a tenth of a CPU, so the speeds above come from
+GitHub's machines, not from this site.
 
 ## Contents
 [Architecture](#architecture) · [Life of an order](#life-of-an-order) · [Zero oversell](#zero-oversell-one-statement) ·
@@ -389,7 +392,7 @@ curl -s -XPOST $B/api/ops/ask -H 'content-type: application/json' -d '{"question
 | **M7** logs, metrics, AI ops assistant | done | CI breaks payments and checks the answer |
 | **G1** chaos test · **G2** dead-letter queue and replay | done | kills a consumer, kills an inventory copy |
 | **Bonus** nearest store, restock suggestions, Kubernetes | done; the Helm chart is checked but not run on a cluster | `blinkut verify`, `helm lint` |
-| Public site | scripts tested on a clean machine, **not deployed yet** | CI `server` job |
+| Public site | live on a free Render server | sale, cheats and order trace run in a browser on 23 Dec |
 
 Not built: real payments, real SMS or email (notifications are only saved), user sign-up, and an admin page for stock.
 
