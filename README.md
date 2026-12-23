@@ -6,6 +6,8 @@
 
 *Every unit sold exactly once. Load shed, never dropped on the floor.*
 
+**A project by [Soumyadeep Saha](https://github.com/soumyadeepSaha)**
+
 ![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)
 ![Postgres](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
 ![Redis](https://img.shields.io/badge/Redis_Streams-7-DC382D?logo=redis&logoColor=white)
@@ -35,7 +37,7 @@
 
 ![The front page after a sale: 500 people wanted 50 boxes, exactly 50 got one](docs/images/front-page.png)
 
-*The front page: anybody can run a sale, try to cheat it, follow one order and break payments, with buttons.*
+*The front page: anybody can run a sale, try to cheat it and follow one order, with buttons. Breaking payments needs the demo key.*
 
 **Live site:** <https://blinkut-flash-sale-5c3a.onrender.com> (after a quiet spell the first visit takes about a minute, because
 the free server has to wake up). Also there: [dashboard](https://blinkut-flash-sale-5c3a.onrender.com/dashboard) and
@@ -46,7 +48,7 @@ GitHub's machines, not from this site.
 [Architecture](#architecture) · [Life of an order](#life-of-an-order) · [Zero oversell](#zero-oversell-one-statement) ·
 [Reservation states](#reservation-states) · [Saga](#checkout-saga-and-compensation) · [Events](#events-outbox--streams--read-model) ·
 [Spike protection](#spike-protection) · [AI ops copilot](#observability-and-ai-ops-copilot) · [Tech stack](#tech-stack) ·
-[Setup](#setup) · [Test logins](#test-logins) · [Check a deployment](#check-a-deployment) · [Feature status](#feature-status) · [AI usage log](#ai-usage-log)
+[Setup](#setup) · [Test logins](#test-logins) · [Check a deployment](#check-a-deployment) · [Feature status](#feature-status) · [AI usage log](#ai-usage-log) · [Bugs found](#bugs-found-by-testing)
 
 ## Architecture
 
@@ -424,17 +426,28 @@ k6 run -e BASE_URL=… loadtest/flash-sale.js
 
 ## AI usage log
 
-This project was built with **Claude** (Anthropic), working as a coding agent. The commits are in Soumyadeep's name; this
-log says who did what.
+Used **Claude** (Anthropic) as a coding agent for the code, tests and docs.
 
-| | |
+**What I did**
+
+| Area | My part |
 |---|---|
-| **What Claude wrote** | nearly all of the code, tests, deployment scripts, diagrams and documentation, from the hackathon brief and the directions below |
-| **What Soumyadeep decided** | the switch from TypeScript to Go, goose for migrations, sqlc and pgx for data access, replacing the first version completely, the scope of each round of fixes, and what goes in the docs |
-| **How AI-written code was checked** | every push runs the tests with the race detector, a deployment rehearsal, a crash test and an AI ops drill; load tests count oversold units in the database, not in the test script |
-| **AI inside the product** | the ops assistant answers with fixed rules. With `ANTHROPIC_API_KEY` set, Claude uses the same tools to refine the answer |
+| Direction | took on the problem, asked for a plan before any code and for the work to be committed step by step |
+| Language | moved the project from TypeScript to Go |
+| Data access | asked for goose migrations and an ORM-style layer, then chose sqlc with pgx |
+| Rewrite | had the first version replaced completely, so that two versions would not live side by side |
+| How judges use it | asked how people without a terminal would try the project; the front page came out of that |
+| AI assistant | asked how anyone could use it for free; it works without a paid key |
+| Quality | asked for reviews before deploying, more than once, and approved the fixes: Redis filling up, paid orders refunded under overload, webhook formats, random declines, the load test's size, Indian time in the AI's answers |
+| Submission | set the checklist for this README and the architecture notes, and the plain style of the commit messages |
+| Documentation | asked for the project name, the diagrams, flowcharts and sequence diagrams, and a study guide; edited this README |
+| Hosting | decided on free hosting only, provided the Render account, and set up commit signing on GitHub |
+| Load test claim | asked whether judges can really check 3,000 requests a second; the steps to repeat it were corrected because of that |
 
-Mistakes in AI-written code that testing caught:
+## Bugs found by testing
+
+Every push runs the tests with the race detector, a deployment rehearsal, a crash test and an AI ops drill. They and the load
+tests caught these:
 
 | Date | What was wrong | What changed |
 |---|---|---|
