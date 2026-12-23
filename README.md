@@ -329,7 +329,7 @@ git clone https://github.com/soumyadeepSaha/xyz && bash xyz/deploy/gcp/up.sh
 bash xyz/deploy/gcp/loadtest.sh    # 3,000 requests a second from a second machine
 bash xyz/deploy/gcp/down.sh        # removes everything; the server costs money while it exists
 ```
-Other ways: `render.yaml` (one container on Render, paid plans) and `helm install blinkut deploy/helm/blinkut` (Kubernetes).
+Other ways: `render.yaml` (one container on Render, free plans) and `helm install blinkut deploy/helm/blinkut` (Kubernetes).
 
 **Settings:** every one has a default that works locally. [`.env.example`](.env.example) lists them with an explanation. There
 are no real secrets in this repo: `whsec_aiopen_r2_test` is the test secret from the hackathon brief, and `deploy/gcp`

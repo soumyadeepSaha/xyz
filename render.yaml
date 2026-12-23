@@ -1,24 +1,31 @@
-# The small alternative to deploy/gcp: one container running every service (SERVICE=all) on Render, with managed
+# The free alternative to deploy/gcp: one container running every service (SERVICE=all) on Render, with managed
 # Postgres and Redis-compatible Key Value. Dashboard -> New -> Blueprint -> pick this repo.
-# The plans below are paid; check Render's current prices before you click deploy. After it is live, run
-#   blinkut verify https://<your-url>
+#
+# Everything below is on the free plan: 0.1 CPU and 512 MB for the app, 25 MB and 50 connections for Redis. That is enough
+# for every check, not for 3,000 requests a second. The app sleeps after 15 quiet minutes and needs about a minute to
+# wake up; the free database is deleted after 30 days. Paid sizes that suit it better: 1c-2g, 256mb and 0.5c-1g, with
+# REDIS_POOL=200, FLASH_ADMIT_PER_SEC=100 and without the three settings marked "free plan".
+# After it is live: blinkut verify https://<your-url>
 # Region: Singapore is the closest to India. Render cannot move a service or database later.
 services:
   - type: web
     name: blinkut-flash-sale
     runtime: docker
     region: singapore
-    plan: 1c-2g
+    plan: free
     healthCheckPath: /health
     envVars:
       - { key: SERVICE, value: all }
       - { key: EVAL_ENABLED, value: "true" }
       - { key: PAYMENT_WEBHOOK_SECRET, value: whsec_aiopen_r2_test }
       - { key: OPS_TIMEZONE, value: Asia/Kolkata }
-      # Sized for one small instance: DB pools fit themselves to the server's max_connections (100 on this plan);
-      # Redis stays under the plan's 250 clients; the waiting room admits what one instance can check out.
-      - { key: REDIS_POOL, value: "200" }
-      - { key: FLASH_ADMIT_PER_SEC, value: "100" }
+      # During a deploy the old and the new copy run side by side for a moment, so each may use only half of the
+      # connections: 50 on Redis, 100 on Postgres. The waiting room admits what a tenth of a CPU can check out.
+      - { key: REDIS_POOL, value: "22" }
+      - { key: FLASH_ADMIT_PER_SEC, value: "15" }
+      - { key: DB_MAX_CONNS, value: "40" }       # free plan
+      - { key: OPS_LOG_MAXLEN, value: "5000" }   # free plan
+      - { key: GOMEMLIMIT, value: 400MiB }       # free plan
       # Render sits behind Cloudflare, which overwrites this header; X-Forwarded-For can be forged by callers.
       - { key: CLIENT_IP_HEADER, value: CF-Connecting-IP }
       # Password for POST /api/eval/incident (AI ops demo). Read it in the dashboard; keep it to yourself.
@@ -34,13 +41,12 @@ services:
   - type: keyvalue
     name: blinkut-redis
     region: singapore
-    plan: 256mb
+    plan: free
     maxmemoryPolicy: noeviction
     ipAllowList: []
 databases:
   - name: blinkut-db
     region: singapore
-    plan: 0.5c-1g
-    diskSizeGB: 5
+    plan: free
     postgresMajorVersion: "16" # the version all tests run on
     databaseName: blinkut
