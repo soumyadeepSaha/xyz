@@ -3,7 +3,9 @@
 **Where:** a GitHub-hosted machine (4 CPUs, 16 GB), run
 [51191349944](https://github.com/soumyadeepSaha/xyz/actions/runs/51191349944) on 23 December. Postgres, Redis, every
 service as its own process and the load generator all share that one machine. The test runs again on every change to the
-services. Anyone can repeat it: Actions tab, **loadtest**, *Run workflow*, or `k6 run loadtest/flash-sale.js`.
+services. Anyone can repeat it for free: fork the repo, open
+the fork's Actions tab, choose **loadtest** and *Run workflow*. Or on a computer with 4 or more CPUs: `docker compose up --build`, then
+`k6 run -e PROFILE=full loadtest/flash-sale.js`.
 
 ## On the live site
 <https://blinkut-flash-sale-5c3a.onrender.com> is a free server in Singapore with a tenth of a CPU. These runs come from GitHub's
