@@ -40,8 +40,9 @@
 
 *The front page: anybody can run a sale, try to cheat it and follow one order, with buttons. Breaking payments needs the demo key.*
 
-**Live site:** <https://blinkut-flash-sale-5c3a.onrender.com> (after a quiet spell the first visit takes about a minute, because
-the free server has to wake up). Also there: [dashboard](https://blinkut-flash-sale-5c3a.onrender.com/dashboard) and
+**Live site:** <https://blinkut-flash-sale-5c3a.onrender.com> (the free server
+sleeps when nobody visits. The first visit then takes about a minute to wake it, and may show "502 Bad Gateway" until then:
+wait a little and reload). Also there: [dashboard](https://blinkut-flash-sale-5c3a.onrender.com/dashboard) and
 [API docs](https://blinkut-flash-sale-5c3a.onrender.com/docs). It runs on a tenth of a CPU, so the speeds above come from
 GitHub's machines, not from this site.
 
