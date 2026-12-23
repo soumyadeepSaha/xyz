@@ -7,7 +7,7 @@ on:
       site: { description: "Address of the site", default: "https://blinkut-flash-sale-5c3a.onrender.com" }
   push:
     branches: [main]
-    paths: [".github/workflows/live.yml", "render.yaml"]
+    paths: [".github/workflows/live.yml", "render.yaml", "loadtest/flash-sale.js"]
 jobs:
   live:
     runs-on: ubuntu-latest
@@ -28,9 +28,8 @@ jobs:
           exit 1
       - name: the 23 checks
         run: go run ./cmd/blinkut verify "$SITE"
+      # Half the speed limit of the default test: this server has a tenth of a CPU. Oversold units and errors count as usual.
       - name: load test, 50 requests a second
-        run: k6 run -q --no-usage-report -e BASE_URL="$SITE" -e PEAK_RPS=40 -e BROWSE_RPS=10 -e STOCK=100 loadtest/flash-sale.js
-      - name: load test, 250 requests a second (more than this server can do quickly)
-        if: always()
-        continue-on-error: true
-        run: k6 run -q --no-usage-report -e BASE_URL="$SITE" loadtest/flash-sale.js
+        run: k6 run -q --no-usage-report -e BASE_URL="$SITE" -e PEAK_RPS=40 -e BROWSE_RPS=10 -e STOCK=100 -e MAX_P95_MS=3000 loadtest/flash-sale.js
+      - name: load test, 250 requests a second
+        run: k6 run -q --no-usage-report -e BASE_URL="$SITE" -e MAX_P95_MS=3000 loadtest/flash-sale.js

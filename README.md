@@ -388,7 +388,7 @@ curl -s -XPOST $B/api/ops/ask -H 'content-type: application/json' -d '{"question
 | **M3** checkout saga with signed webhooks | done | end-to-end tests for every outcome |
 | **M4** events, outbox, replay | done | rebuild and duplicate tests |
 | **M5** spike protection | done | overload tests: 429 instead of errors |
-| **M6** load test | done on GitHub's machines, **live run still to do** | [RESULTS.md](loadtest/results/RESULTS.md) |
+| **M6** load test | done on the live site (240 req/s, slow but 0 oversold) and at 3,000 req/s on GitHub's machines | [RESULTS.md](loadtest/results/RESULTS.md) |
 | **M7** logs, metrics, AI ops assistant | done | CI breaks payments and checks the answer |
 | **G1** chaos test · **G2** dead-letter queue and replay | done | kills a consumer, kills an inventory copy |
 | **Bonus** nearest store, restock suggestions, Kubernetes | done; the Helm chart is checked but not run on a cluster | `blinkut verify`, `helm lint` |

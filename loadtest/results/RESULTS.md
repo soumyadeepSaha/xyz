@@ -5,8 +5,21 @@
 service as its own process and the load generator all share that one machine. The test runs again on every change to the
 services. Anyone can repeat it: Actions tab, **loadtest**, *Run workflow*, or `k6 run loadtest/flash-sale.js`.
 
-**Still to do:** the brief asks for this test on the live deployment. After deploying, run `bash deploy/gcp/loadtest.sh` and add
-its report here.
+## On the live site
+<https://blinkut-flash-sale-5c3a.onrender.com> is a free server in Singapore with a tenth of a CPU. These runs come from GitHub's
+machines over the internet. The **live** workflow repeats them, together with the 23 checks, which all pass.
+
+| Run on 23 December | Offered | At the peak | p95 all / reserve | Error rate | Sold / stock | Oversold |
+|---|---|---|---|---|---|---|
+| [first](https://github.com/soumyadeepSaha/xyz/actions/runs/51260058383) | 50/s | 54 req/s | 2,156 / 1,527 ms | 0.07% | 100 / 100 | **0** |
+| first | 250/s | 216 req/s | 3,089 / 1,193 ms | 0.02% | 199 / 200 | **0** |
+| [after tuning](https://github.com/soumyadeepSaha/xyz/actions/runs/51263772280) | 50/s | 55 req/s | 2,197 / 1,488 ms | 0.27% | 99 / 100 | **0** |
+| after tuning | 250/s | 240 req/s | 1,666 / 1,486 ms | 0.02% | 200 / 200 | **0** |
+
+All four runs are slower than the script's own limit (p95 under 1,500 ms), so it reported FAIL for speed. Stock and errors were
+inside their limits every time. This server cannot show the brief's 3,000 requests a second; the numbers below can.
+
+## On a bigger machine
 
 | Profile | What it does | At the peak | p95 all / reserve | Error rate | Sold / stock | Oversold |
 |---|---|---|---|---|---|---|

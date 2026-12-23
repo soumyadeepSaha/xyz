@@ -31,6 +31,7 @@ const BASE = (__ENV.BASE_URL || 'http://localhost:8080').replace(/\/$/, '');
 const PRODUCT = __ENV.PRODUCT_ID || 'diwali-sweets-box';
 const [PEAK, BROWSE, DURATION, STOCK, USERS] = ['PEAK_RPS', 'BROWSE_RPS', 'DURATION', 'STOCK', 'USERS'].map(num);
 const RAMP = 10; // seconds to reach the peak
+const MAX_P95 = Number(__ENV.MAX_P95_MS || 1500); // the small profile fails when it is slower than this
 const DECLINE = Number(__ENV.DECLINE_PCT || 5) / 100; // this share of buyers uses a card that is declined
 
 const reserveOk = new Counter('reserve_ok');
@@ -62,7 +63,7 @@ export const options = {
     oversell_count: ['value==0'],
     server_errors: ['rate<0.01'],
     // Seen from the caller, so this includes the network. The big profiles measure; only the small one judges speed.
-    ...(PROFILE === 'small' ? { http_req_duration: ['p(95)<1500'] } : {}),
+    ...(PROFILE === 'small' ? { http_req_duration: [`p(95)<${MAX_P95}`] } : {}),
   },
   summaryTrendStats: ['avg', 'p(50)', 'p(95)', 'p(99)', 'max'],
 };
@@ -123,7 +124,8 @@ export function teardown(data) {
 
 export function handleSummary(data) {
   const v = (k, f = 'count') => (data.metrics[k] ? data.metrics[k].values[f] : 0);
-  const failed = Object.values(data.metrics).some((m) => Object.values(m.thresholds || {}).some((t) => !t.ok));
+  const WHY = { oversell_count: 'units were oversold', server_errors: '1% or more of the requests failed', http_req_duration: `slow, p95 above ${MAX_P95} ms` };
+  const failed = Object.entries(data.metrics).filter(([, m]) => Object.values(m.thresholds || {}).some((t) => !t.ok)).map(([k]) => WHY[k] || k);
   const report = {
     profile: PROFILE,
     base_url: BASE,
@@ -144,7 +146,7 @@ export function handleSummary(data) {
     checkout_try_later_429: v('checkout_try_later_429'),
     units_sold_confirmed: v('orders_confirmed_units', 'value'),
     oversell_count: v('oversell_count', 'value'),
-    result: failed ? 'FAIL' : 'PASS',
+    result: failed.length ? `FAIL (${failed.join('; ')})` : 'PASS',
   };
   const text = `\n==== Dhamaka flash-sale load test ====\n${Object.entries(report).map(([k, x]) => `${k.padEnd(28)} ${x}`).join('\n')}\n`;
   return { stdout: text, ...(__ENV.SAVE_JSON ? { [__ENV.SAVE_JSON]: JSON.stringify({ report, k6: data.metrics }, null, 1) } : {}) };
