@@ -490,6 +490,12 @@ const MEANING = {
   'checkout checkout_started': 'The order waits for its payment',
   'checkout webhook_processed': 'The result is saved with the order',
 };
+const REFUSAL = {
+  '429 /api/cart/reserve': 'The buyer is asked to wait a moment',
+  '429 /internal/reservations': 'Too busy, so the buyer has to wait',
+  '409 /api/cart/reserve': 'The buyer hears that the boxes are gone',
+  '409 /internal/reservations': 'The shelf is empty',
+};
 const ORDER = ['gateway', 'checkout', 'inventory', 'payment-mock', 'catalog', 'notification']; // callers before the called
 
 // journey turns one request's log lines from all services into list items, in the order the work began.
@@ -502,7 +508,7 @@ async function journey(id) {
     return {
       start: Date.parse(l.time) - (http ? l.duration_ms : 0),
       service: l.service,
-      text: failed ? (l.status >= 500 ? 'Fails' : 'Refuses') : MEANING[name] ?? (http ? 'Answers a call' : `${l.msg}${error}`),
+      text: failed ? REFUSAL[`${l.status} ${l.route}`] ?? (l.status >= 500 ? 'Fails' : 'Refuses') : MEANING[name] ?? (http ? 'Answers a call' : `${l.msg}${error}`),
       detail: http ? `${l.method} ${l.route} answered ${l.status} in ${l.duration_ms} ms` : l.event === 'event_applied' ? `event ${l.type}, applied ${l.after_ms} ms after it happened` : l.event,
     };
   }).sort((a, b) => a.start - b.start || ORDER.indexOf(a.service) - ORDER.indexOf(b.service));

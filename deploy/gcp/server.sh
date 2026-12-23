@@ -50,6 +50,7 @@ docker compose build
 for try in 1 2 3; do # a port can still be held for a moment by something that is just stopping
   docker compose up -d --remove-orphans && break
   [ "$try" -lt 3 ] || { echo "The containers do not start. Who has the web ports:"; ss -ltnup '( sport = :80 or sport = :443 )'; false; }
+  docker compose rm -sf caddy # after a failed start Docker would bring it back without its ports
   sleep 10
 done
 docker image prune -f >/dev/null
