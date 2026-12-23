@@ -47,7 +47,8 @@ Same tools over MCP for Claude Desktop / Claude Code:
 * `POST /api/cart/reserve-nearest {"product_id","qty","lat","lng"}` → reserves at the nearest store that has stock
   (skips sold-out stores; the conditional UPDATE is still the arbiter).
 * `GET /api/stores/:id/restock-suggestions` → velocity/min, minutes to stock-out, suggested qty, urgency.
-* `helm install blinkut deploy/helm/blinkut`.
+* Kubernetes: `scripts/kind.sh`, or show the `kubernetes` job of the latest CI run (Actions tab): 23 checks on a cluster, then a
+  pod killed during a sale.
 
 ## Likely questions — short answers
 * **Consistency model?** Strong, linearizable per stock row (single conditional UPDATE, DB constraints); eventual but

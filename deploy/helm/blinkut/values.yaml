@@ -1,5 +1,7 @@
+# Build the image and put it where the cluster can get it; it is not published anywhere. scripts/kind.sh does this for a
+# test cluster on one machine.
 image:
-  repository: ghcr.io/soumyadeepsaha/blinkut
+  repository: blinkut
   tag: latest
   pullPolicy: IfNotPresent
 
@@ -13,16 +15,15 @@ secrets:
   internalJwtSecret: change-me-too
   paymentWebhookSecret: whsec_aiopen_r2_test
   anthropicApiKey: ""
+  demoToken: "" # turns on POST /api/eval/incident for whoever knows it
 
+# dbConns is the most database connections one copy may open. With every service at its largest they add up to 315, which
+# fits the 400 that the bundled Postgres allows.
 services:
-  gateway:      { port: 8080, replicas: 3, public: true,  hpa: { min: 3, max: 30, cpu: 60 }, resources: { cpu: 500m, memory: 256Mi } }
-  inventory:    { port: 8082, replicas: 3, hpa: { min: 3, max: 12, cpu: 60 }, resources: { cpu: 500m, memory: 256Mi } }
-  checkout:     { port: 8083, replicas: 2, hpa: { min: 2, max: 10, cpu: 60 }, resources: { cpu: 500m, memory: 256Mi } }
-  catalog:      { port: 8081, replicas: 2, hpa: { min: 2, max: 10, cpu: 60 }, resources: { cpu: 250m, memory: 256Mi } }
+  gateway:      { port: 8080, replicas: 3, public: true, hpa: { min: 3, max: 30, cpu: 60 }, resources: { cpu: 500m, memory: 256Mi } }
+  inventory:    { port: 8082, replicas: 3, dbConns: 25, hpa: { min: 3, max: 6, cpu: 60 }, resources: { cpu: 500m, memory: 256Mi } }
+  checkout:     { port: 8083, replicas: 2, dbConns: 30, hpa: { min: 2, max: 4, cpu: 60 }, resources: { cpu: 500m, memory: 256Mi } }
+  catalog:      { port: 8081, replicas: 2, dbConns: 6, hpa: { min: 2, max: 5, cpu: 60 }, resources: { cpu: 250m, memory: 256Mi } }
   payment-mock: { port: 8084, replicas: 1, resources: { cpu: 250m, memory: 128Mi } }
-  notification: { port: 8086, replicas: 2, resources: { cpu: 100m, memory: 128Mi } }
-  ops-copilot:  { port: 8085, replicas: 1, public: true, resources: { cpu: 250m, memory: 256Mi } }
-
-ingress:
-  enabled: false
-  host: blinkut.example.com
+  notification: { port: 8086, replicas: 2, dbConns: 5, resources: { cpu: 100m, memory: 128Mi } }
+  ops-copilot:  { port: 8085, replicas: 1, dbConns: 5, resources: { cpu: 250m, memory: 256Mi } }

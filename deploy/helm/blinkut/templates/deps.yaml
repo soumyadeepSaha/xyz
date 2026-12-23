@@ -16,6 +16,7 @@ spec:
           args: ["-c", "max_connections=400"]
           env: [{ name: POSTGRES_PASSWORD, value: postgres }, { name: POSTGRES_DB, value: blinkut }]
           ports: [{ containerPort: 5432 }]
+          readinessProbe: { exec: { command: [pg_isready, -h, 127.0.0.1, -U, postgres] }, periodSeconds: 2 }
 ---
 apiVersion: v1
 kind: Service

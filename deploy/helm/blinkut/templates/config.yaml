@@ -23,3 +23,4 @@ stringData:
   INTERNAL_JWT_SECRET: {{ .Values.secrets.internalJwtSecret | quote }}
   PAYMENT_WEBHOOK_SECRET: {{ .Values.secrets.paymentWebhookSecret | quote }}
   ANTHROPIC_API_KEY: {{ .Values.secrets.anthropicApiKey | quote }}
+  DEMO_TOKEN: {{ .Values.secrets.demoToken | quote }}

@@ -57,12 +57,23 @@ jobs:
           curl -sSL https://github.com/grafana/k6/releases/download/v0.54.0/k6-v0.54.0-linux-amd64.tar.gz | tar xz
           EVAL_ENABLED=true LOG_LEVEL=warn ./bin/blinkut & sleep 5
           ./k6-v0.54.0-linux-amd64/k6 run --no-usage-report loadtest/flash-sale.js
-  helm:
+  # A real Kubernetes cluster (kind) on GitHub's machine: every service as its own pods, the judges' steps, and a pod killed in
+  # the middle of a sale. The same script works on any computer with Docker.
+  kubernetes:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
-      - run: helm lint deploy/helm/blinkut && helm template t deploy/helm/blinkut > /dev/null
+        with: { ref: "${{ github.ref }}" }
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - run: helm lint deploy/helm/blinkut
+      - run: curl -sSL https://github.com/grafana/k6/releases/download/v0.54.0/k6-v0.54.0-linux-amd64.tar.gz | sudo tar xz -C /usr/local/bin --strip-components=1
+      - run: scripts/kind.sh
+      - name: logs
+        if: failure()
+        run: |
+          kubectl get pods,svc,hpa -o wide; kubectl get events --sort-by=.lastTimestamp | tail -40
+          for d in gateway inventory checkout catalog payment-mock notification ops-copilot; do echo "== $d"; kubectl logs "deployment/blinkut-$d" --tail 25; done
   # Dress rehearsal of the live deployment: the real image, one container, a Postgres limited to its default
   # 100 connections, only the public port. Runs the judges' steps, a spike and both AI ops drills.
   rehearsal:

@@ -29,6 +29,7 @@
 | Units sold and stock | **2,000 of 2,000**, oversold **0**, counted in the database |
 | Orders for one product | about 100 to 200 a second depending on the machine, none lost or refunded |
 | An event consumer killed in the middle | **0 events lost** |
+| An inventory pod killed on a Kubernetes cluster in the middle of a sale | **0 oversold**, replaced by a new pod, 0.009% of requests failed |
 | An inventory server killed in the middle of a sale | **0 oversold**, 0.025% of requests failed |
 | Every push | tests with the race detector, 23 judge checks, a spike, a crash and an AI ops drill |
 
@@ -334,7 +335,11 @@ git clone https://github.com/soumyadeepSaha/xyz && bash xyz/deploy/gcp/up.sh
 bash xyz/deploy/gcp/loadtest.sh    # 3,000 requests a second from a second machine
 bash xyz/deploy/gcp/down.sh        # removes everything; the server costs money while it exists
 ```
-Other ways: `render.yaml` (one container on Render, free plans) and `helm install blinkut deploy/helm/blinkut` (Kubernetes).
+Another way: `render.yaml` (one container on Render, free plans). The live site runs on this.
+
+**4. Kubernetes:** `scripts/kind.sh` starts a cluster on your computer, installs everything with the Helm chart in `deploy/helm`, runs the
+23 checks and kills an inventory pod in the middle of a sale. It needs Docker, Go, kind, kubectl, helm and k6. For another cluster, build the
+image, put it in a registry the cluster can read, and set `image.repository` in `values.yaml`.
 
 **Settings:** every one has a default that works locally. [`.env.example`](.env.example) lists them with an explanation. There
 are no real secrets in this repo: `whsec_aiopen_r2_test` is the test secret from the hackathon brief, and `deploy/gcp`
@@ -393,7 +398,7 @@ curl -s -XPOST $B/api/ops/ask -H 'content-type: application/json' -d '{"question
 | **M6** load test | done on the live site (240 req/s, slow but 0 oversold) and at 3,000 req/s on GitHub's machines | [RESULTS.md](loadtest/results/RESULTS.md) |
 | **M7** logs, metrics, AI ops assistant | done | CI breaks payments and checks the answer |
 | **G1** chaos test · **G2** dead-letter queue and replay | done | kills a consumer, kills an inventory copy |
-| **Bonus** nearest store, restock suggestions, Kubernetes | done; the Helm chart is checked but not run on a cluster | `blinkut verify`, `helm lint` |
+| **Bonus** nearest store, restock suggestions, Kubernetes | done; the first two work on the live site, Kubernetes runs on a test cluster in CI | `blinkut verify`, CI `kubernetes` job |
 | Public site | live on a free Render server | sale, cheats and order trace run in a browser on 23 Dec |
 
 Not built: real payments, real SMS or email (notifications are only saved), user sign-up, and an admin page for stock.
