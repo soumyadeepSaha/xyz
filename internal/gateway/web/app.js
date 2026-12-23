@@ -40,8 +40,16 @@ async function reserve(shop, token, onWait = () => {}, trace) {
   return { status: 429, data: {} };
 }
 
-const pay = (token, reservation, { key = newId(), simulate, trace } = {}) =>
-  call('POST', '/api/checkout', { token, trace, body: { reservation_id: reservation }, headers: { 'idempotency-key': key, ...(simulate && { 'x-simulate-payment': simulate }) } });
+// pay retries like reserve does: a busy checkout or a lost answer is tried again with the same key, so it cannot charge twice.
+async function pay(token, reservation, { key = newId(), simulate, trace } = {}) {
+  let r;
+  for (let attempt = 0; attempt < 15; attempt++) {
+    r = await call('POST', '/api/checkout', { token, trace, body: { reservation_id: reservation }, headers: { 'idempotency-key': key, ...(simulate && { 'x-simulate-payment': simulate }) } });
+    if (![0, 429, 503].includes(r.status)) break;
+    await sleep(r.retryAfter * 1000);
+  }
+  return r;
+}
 
 // settled follows an order until it is no longer waiting for its payment.
 async function settled(order, token, limit = 60000) {
