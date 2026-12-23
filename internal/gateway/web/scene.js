@@ -37,11 +37,12 @@ function drawBox(g, x, y, s) {
   g.fillStyle = '#ffe3a0'; g.fillRect(x + s * 0.42, y, s * 0.16, s);
 }
 
-export function createScene(canvas, stage) {
+export function createScene(canvas, stage, on = {}) {
   const ctx = canvas.getContext('2d');
   let W = 0, H = 0, dpr = 1, at = null; // at: where things stand, worked out by layout()
   let town = null, want = { boxes: 50, buyers: 500 }, left = 50, rushing = false;
   let people = [], flying = [], rockets = [], parts = [], word = null, queue = [], nextLaunch = 0, flash = 0;
+  let me = 0, over = -1, warm = 0; // the buyer you are, the one pointed at, and until when to draw smoothly
 
   // ---- where everything stands
 
@@ -124,13 +125,14 @@ export function createScene(canvas, stage) {
   // ---- the parts that move
 
   function burst(x, y, color, big = 1) {
-    const kind = Math.random(), n = Math.round((kind < 0.25 ? 34 : 54) * (parts.length > 2200 ? 0.45 : 1)), second = FIRE[Math.floor(Math.random() * FIRE.length)];
+    const kind = Math.random(), n = Math.round((kind < 0.25 ? 34 : 54) * (parts.length > 2200 ? 0.45 : 1) * (word ? 0.55 : 1)), second = FIRE[Math.floor(Math.random() * FIRE.length)];
     const speed = (at.sky.h * 0.42 + 46) * big;
     for (let i = 0; i < n; i++) {
       const a = (i / n) * TAU + Math.random() * 0.12, v = kind < 0.25 ? speed : speed * Math.sqrt(Math.random()) * 1.05; // a ring, or a full ball
       parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, age: 0, life: 1.1 + Math.random() * 0.8, color: kind > 0.7 && i % 2 ? second : color, r: 3.2 + Math.random() * 3 });
     }
     flash = Math.min(0.5, flash + 0.16);
+    on.burst?.((x - at.x) / at.w, big);
   }
 
   function launch(i) { queue.push(i); }
@@ -159,11 +161,23 @@ export function createScene(canvas, stage) {
     ctx.globalAlpha = 1;
   }
 
+  // a light on the ground, an arrow and a name for the buyer you are; a ring for the one you point at
+  function drawMarks(t) {
+    const p = people[me], q = people[over];
+    if (q && q !== p) { ctx.strokeStyle = '#fff3d6'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(q.x, q.y + q.s * 3, q.s * 13, 0, TAU); ctx.stroke(); }
+    if (!p) return;
+    const s = p.s * 7, top = p.y - s * (p.lit > 0 ? 2.9 : 1.5) - 5 - (still ? 0 : Math.abs(Math.sin(t * 3)) * 5);
+    ctx.fillStyle = '#ffc21a'; ctx.strokeStyle = '#170d42'; ctx.lineWidth = 4; ctx.lineJoin = 'round';
+    ctx.beginPath(); ctx.moveTo(p.x, top); ctx.lineTo(p.x - 12, top - 16); ctx.lineTo(p.x + 12, top - 16); ctx.closePath(); ctx.stroke(); ctx.fill();
+    ctx.font = '27px Modak, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
+    ctx.lineWidth = 6; ctx.strokeText('You', p.x, top - 21); ctx.fillText('You', p.x, top - 21);
+  }
+
   let clock = 0, last = 0, drawn = 0;
   function frame(ms) {
     if (!running) return;
     requestAnimationFrame(frame);
-    const busy = rushing || parts.length || rockets.length || flying.length || queue.length || (word && clock - word.born < 3);
+    const busy = clock < warm || rushing || parts.length || rockets.length || flying.length || queue.length || (word && clock - word.born < 3);
     if (ms - drawn < (busy ? 12 : 48)) return; // a quiet street needs few frames
     const dt = Math.min(0.05, (ms - last) / 1000 || 0.016);
     last = drawn = ms; clock += dt;
@@ -190,7 +204,12 @@ export function createScene(canvas, stage) {
       p.dim = Math.max(0, Math.min(1, p.dim + (p.state === 'late' ? dt * 2.5 : -dt * 4)));
       if ((p.state === 'holding' || p.state === 'bought') && !p.coming) p.lit = Math.min(1, p.lit + dt * 6); else if (p.state !== 'holding' && p.state !== 'bought') p.lit = Math.max(0, p.lit - dt * 6);
     }
-    for (const i of at.backToFront) drawPerson(people[i], t);
+    for (const i of at.backToFront) {
+      const p = people[i];
+      if (i === me) { ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = 0.8; ctx.drawImage(spark('#ffc21a'), p.x - p.s * 24, p.y - p.s * 16, p.s * 48, p.s * 42); ctx.globalCompositeOperation = 'source-over'; }
+      drawPerson(p, t);
+    }
+    drawMarks(t);
 
     flying = flying.filter((f) => {
       f.t += dt / (still ? 0.01 : 0.55);
@@ -201,9 +220,10 @@ export function createScene(canvas, stage) {
     });
 
     if (queue.length && t >= nextLaunch) {
-      const p = people[queue.shift()] ?? people[0];
+      const who = queue.shift(), p = people[who] ?? people[0], mine = who === me;
+      on.launch?.((p.x - at.x) / at.w);
       nextLaunch = t + Math.min(0.11, 2.4 / (queue.length + 1));
-      if (!still) rockets.push({ x: p.x, y: p.y - 10, x0: p.x, y0: p.y - 10, tx: at.sky.x + at.sky.w * (word ? (Math.random() < 0.5 ? 0.03 : 0.79) + Math.random() * 0.18 : 0.06 + Math.random() * 0.88), ty: at.sky.y + at.sky.h * (0.12 + Math.random() * 0.7), t: 0, color: FIRE[Math.floor(Math.random() * FIRE.length)] });
+      if (!still) rockets.push({ x: p.x, y: p.y - 10, x0: p.x, y0: p.y - 10, tx: at.sky.x + at.sky.w * (word ? (Math.random() < 0.5 ? 0.03 : 0.79) + Math.random() * 0.18 : 0.06 + Math.random() * 0.88), ty: at.sky.y + at.sky.h * (0.12 + Math.random() * 0.7), t: 0, mine, color: mine ? '#ffc21a' : FIRE[Math.floor(Math.random() * FIRE.length)] });
     }
     ctx.globalCompositeOperation = 'lighter';
     rockets = rockets.filter((r) => {
@@ -213,7 +233,7 @@ export function createScene(canvas, stage) {
       parts.push({ x: r.x, y: r.y, vx: (Math.random() - 0.5) * 14, vy: 26, age: 0.3, life: 0.7, color: '#ffc21a', r: 2.4 });
       ctx.drawImage(spark(r.color), r.x - 8, r.y - 8, 16, 16);
       if (r.t < 1) return true;
-      burst(r.x, r.y, r.color);
+      burst(r.x, r.y, r.color, r.mine ? 1.7 : 1); // yours is the biggest
       return false;
     });
     const drag = Math.exp(-dt * 2.1);
@@ -249,7 +269,8 @@ export function createScene(canvas, stage) {
   const go = () => { const on = seen && !document.hidden; if (on && !running) { running = true; requestAnimationFrame(frame); } else if (!on) running = false; };
   new IntersectionObserver(([e]) => { seen = e.isIntersecting; go(); }).observe(canvas);
   document.addEventListener('visibilitychange', go);
-  new ResizeObserver(layout).observe(canvas);
+  const sized = new ResizeObserver(layout);
+  sized.observe(canvas); sized.observe(stage);
   document.fonts.ready.then(() => { layout(); });
 
   return {
@@ -257,6 +278,16 @@ export function createScene(canvas, stage) {
     rush() { rushing = true; for (const p of people) p.state = 'asking'; },
     calm() { rushing = false; },
     person(i, state) { if (people[i]) people[i].state = state; },
+    be(i) { me = i; warm = clock + 0.5; },
+    point(i) { if (i !== over) { over = i; warm = clock + 0.3; } },
+    // near finds the buyer at a place on the page, or -1; placed is the way back
+    near(clientX, clientY, reach = 16) {
+      const box = canvas.getBoundingClientRect(), x = clientX - box.left, y = clientY - box.top;
+      let best = -1, d = reach;
+      people.forEach((p, i) => { const e = Math.hypot(p.x - x, p.y + p.s * 3 - y); if (e < d) { d = e; best = i; } });
+      return best;
+    },
+    placed(i) { const p = people[i]; return p && { x: p.x - at.x, y: p.y - at.y - p.s * (p.lit > 0 ? 20 : 11) }; },
     take(i) { left--; const s = at?.slots[left]; if (s && people[i]) { people[i].coming = true; flying.push({ x: s.x, y: s.y, to: i, t: 0 }); } },
     putBack() { left++; },
     launch, finale: (text, note) => at && finale(text, note),

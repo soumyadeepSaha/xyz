@@ -6,6 +6,8 @@ const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const newId = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
 const zone = document.body.dataset.zone;
 const seconds = (ms) => `${(ms / 1000).toFixed(1)} s`;
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const nth = (n) => `${n}${n % 100 > 10 && n % 100 < 14 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] ?? 'th'}`;
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 // ---------------------------------------------------------------- talking to the API
@@ -81,6 +83,37 @@ async function busy(button, line, work) {
   }
 }
 
+// ---------------------------------------------------------------- sound, only when asked for
+
+let audio = null;
+function noise(seconds, volume, pan, from, to) {
+  if (!audio || audio.playing > 24) return;
+  const { ctx } = audio, now = ctx.currentTime, src = ctx.createBufferSource(), low = ctx.createBiquadFilter(), gain = ctx.createGain(), side = ctx.createStereoPanner();
+  src.buffer = audio.hiss; src.loop = true;
+  low.type = 'lowpass'; low.frequency.setValueAtTime(from, now); low.frequency.exponentialRampToValueAtTime(to, now + seconds);
+  gain.gain.setValueAtTime(volume, now); gain.gain.exponentialRampToValueAtTime(0.0001, now + seconds);
+  side.pan.value = Math.max(-1, Math.min(1, pan * 2 - 1));
+  src.connect(low).connect(gain).connect(side).connect(audio.out);
+  audio.playing++; src.onended = () => audio.playing--;
+  src.start(now, Math.random()); src.stop(now + seconds);
+}
+const thump = (pan, big = 1) => { noise(0.7 * big, 0.5 * big, pan, 1400, 70); setTimeout(noise, 180, 0.5, 0.07, pan, 9000, 3000); };
+const whistle = (pan) => noise(0.35, 0.05, pan, 900, 6000);
+$('sound').onclick = async () => {
+  if (!audio) {
+    const ctx = new AudioContext(), hiss = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate), out = ctx.createDynamicsCompressor();
+    hiss.getChannelData(0).forEach((_, i, d) => { d[i] = Math.random() * 2 - 1; });
+    out.connect(ctx.destination);
+    audio = { ctx, hiss, out, playing: 0 };
+    thump(0.5);
+  } else {
+    await audio.ctx.close();
+    audio = null;
+  }
+  $('sound').textContent = audio ? 'Turn sound off' : 'Turn sound on';
+  $('sound').setAttribute('aria-pressed', Boolean(audio));
+};
+
 // ---------------------------------------------------------------- the sale
 
 const wanted = () => ({
@@ -95,11 +128,52 @@ function headline({ boxes, buyers }, sold) {
   $('get').textContent = `Exactly ${winners} ${over ? 'got' : 'will get'} one.`;
 }
 
-const scene = createScene($('night'), $('stage'));
+const scene = createScene($('night'), $('stage'), { burst: thump, launch: whistle });
+
+// Everybody in the crowd is one real buyer. You are one of them, and the page remembers what happened to each.
+let me = -1, stories = [], myTrace = null;
+function story(i, you) {
+  const s = stories[i], who = you ? 'You' : `Buyer ${i + 1}`, your = you ? 'Your' : 'The';
+  if (!s) return you ? `You are buyer ${i + 1}. Tap anyone to be them instead.` : `Buyer ${i + 1}`;
+  if (!s.rank) return s.waited ? `${who} ${you ? 'were' : 'was'} asked to wait a moment.` : `${who} asked for a box.`;
+  const answer = `${who} ${you ? 'were' : 'was'} answered ${nth(s.rank)}, after ${seconds(s.ms)}`;
+  if (s.state === 'holding') return `${answer}. A box is held, and now it is paid.`;
+  if (s.state === 'bought') return `${answer}, and got a box. ${your} order ${s.order.slice(0, 8)} is paid.`;
+  return s.order ? `${answer}, but the payment did not go through.` : `${answer}. The boxes were gone, and nothing was charged.`;
+}
+function be(i) {
+  me = i;
+  scene.be(i);
+  tellMe();
+}
+function tellMe() {
+  const s = stories[me];
+  if ($('me').textContent !== story(me, true)) $('me').textContent = story(me, true);
+  $('me-steps').hidden = !(myTrace?.i === me && s?.rank && s.state !== 'holding');
+}
+const stageBox = $('stage'), tip = $('tip');
+stageBox.onpointermove = (e) => {
+  const i = e.pointerType === 'touch' ? -1 : scene.near(e.clientX, e.clientY);
+  scene.point(i);
+  stageBox.classList.toggle('over', i >= 0);
+  tip.hidden = i < 0 || i === me;
+  if (tip.hidden) return;
+  const p = scene.placed(i);
+  tip.textContent = story(i);
+  tip.style.left = `${Math.min(stageBox.clientWidth - 130, Math.max(130, p.x))}px`;
+  tip.style.top = `${p.y}px`;
+};
+stageBox.onpointerleave = () => { scene.point(-1); tip.hidden = true; };
+stageBox.onclick = (e) => { const i = scene.near(e.clientX, e.clientY, 30); if (i >= 0) { be(i); tip.hidden = true; } };
+$('me-other').onclick = () => be(Math.floor(Math.random() * wanted().buyers));
 
 // setStage fills the shelf and calls the crowd, then keeps the counts and the picture in step with the answers.
 function setStage({ boxes, buyers }) {
+  stories = [];
+  myTrace = null;
   scene.reset(boxes, buyers);
+  if (me < 0) me = Math.floor(Math.random() * buyers);
+  be(me % buyers);
   const states = [], counts = { bought: 0, holding: 0, waiting: 0, late: 0 };
   let left = boxes;
   const show = () => {
@@ -115,6 +189,8 @@ function setStage({ boxes, buyers }) {
       states[i] = state;
       scene.person(i, state);
       if (state === 'bought') scene.launch(i);
+      if (stories[i]) stories[i].state = state;
+      if (i === me) tellMe();
       show();
     },
     take(i) { left--; scene.take(i); show(); },
@@ -125,6 +201,7 @@ function setStage({ boxes, buyers }) {
 async function runSale() {
   const want = wanted();
   const line = $('sale-status');
+  $('boxes').disabled = $('buyers').disabled = $('me-other').disabled = true;
   headline(want);
   const stage = setStage(want);
   say(line, 'Filling the shelf and calling the buyers.');
@@ -132,11 +209,17 @@ async function runSale() {
   const holders = [], waited = new Set();
   let answered = 0, refused = 0;
   const started = performance.now();
+  stories = shop.tokens.map(() => ({}));
+  myTrace = { i: me, id: `trace-${newId()}` }; // this prefix asks every service to log the whole request
+  tellMe();
   scene.rush();
-  const counts = document.querySelector('.counts'); // on a phone the shop is below the button
-  if (counts.getBoundingClientRect().bottom > innerHeight) counts.scrollIntoView({ block: 'end', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
-  await Promise.all(shop.tokens.map(async (token, i) => {
-    const r = await reserve(shop, token, () => { waited.add(i); stage.person(i, 'waiting'); });
+  const counts = document.querySelector('.me'); // on a phone the shop is below the button
+  if (counts.getBoundingClientRect().bottom > innerHeight) counts.scrollIntoView({ block: 'end', behavior: calm ? 'auto' : 'smooth' });
+  const lineUp = shop.tokens.map((_, i) => i).sort(() => Math.random() - 0.5); // nobody knows who gets through first
+  await Promise.all(lineUp.map(async (i) => {
+    const token = shop.tokens[i];
+    const r = await reserve(shop, token, () => { waited.add(i); stories[i].waited = true; stage.person(i, 'waiting'); }, i === myTrace.i ? myTrace.id : undefined);
+    Object.assign(stories[i], { rank: ++answered, ms: performance.now() - started });
     if (r.status === 200) {
       stage.take(i);
       stage.person(i, 'holding');
@@ -145,14 +228,16 @@ async function runSale() {
       if (r.status !== 409) refused++;
       stage.person(i, 'late');
     }
-    say(line, `${++answered} of ${want.buyers} buyers have their answer.`);
+    say(line, `${answered} of ${want.buyers} buyers have their answer.`);
   }));
   const took = performance.now() - started;
   scene.calm();
   say(line, `${plural(holders.length, 'buyer holds', 'buyers hold')} a box. Now they pay.`);
   await Promise.all(holders.map(async (h) => {
-    const r = await pay(h.token, h.reservation);
+    const r = await pay(h.token, h.reservation, { trace: h.i === myTrace.i ? myTrace.id : undefined });
+    stories[h.i].order = r.data.id;
     const status = r.status === 200 ? await settled(r.data, h.token) : 'FAILED';
+    if (h.i === myTrace.i) myTrace.status = status;
     if (status !== 'CONFIRMED') stage.putBack();
     stage.person(h.i, status === 'CONFIRMED' ? 'bought' : 'late');
   }));
@@ -179,12 +264,32 @@ async function heldBox(trace) {
 }
 
 const tries = {
-  async taps() {
-    const { token, reservation } = await heldBox();
-    const key = newId();
-    const answers = await Promise.all(Array.from({ length: 5 }, () => pay(token, reservation, { key })));
+  async taps(row) {
+    // Every tap in three seconds becomes a real request with the same key, sent as soon as the box is held.
+    const button = row.querySelector('button'), line = row.querySelector('.outcome'), key = newId(), sent = [];
+    let taps = 0, send = null;
+    const tap = () => {
+      if (taps >= 40) return;
+      say(line, `${plural(++taps, 'tap')}. Keep tapping.`);
+      if (!calm) row.querySelector('svg').animate([{ transform: 'scale(0.94)' }, { transform: 'none' }], 130);
+      send?.();
+    };
+    button.disabled = false;
+    button.onclick = tap;
+    tap();
+    const end = sleep(3000);
+    try {
+      const { token, reservation } = await heldBox();
+      send = () => sent.push(pay(token, reservation, { key }));
+      for (let i = 0; i < taps; i++) send();
+      await end;
+    } finally {
+      button.disabled = true;
+      button.onclick = row.start;
+    }
+    const answers = await Promise.all(sent);
     const orders = new Set(answers.filter((a) => a.status === 200).map((a) => a.data.id));
-    return [orders.size === 1, `${plural(answers.length, 'answer')}, ${plural(orders.size, 'order')}. Every tap got the same order back.`, 'Charged once'];
+    return [orders.size === 1, taps === 1 ? '1 tap, 1 order. Tap faster to make it harder.' : `${taps} taps, ${plural(orders.size, 'order')}. Every tap got the same order back.`, 'Charged once'];
   },
   async decline() {
     const { shop, token, reservation } = await heldBox();
@@ -210,16 +315,69 @@ const tries = {
   },
 };
 
+const svg = (name, attrs = {}, text) => {
+  const e = document.createElementNS('http://www.w3.org/2000/svg', name);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text) e.textContent = text;
+  return e;
+};
+
+// A fuse burns for as long as the server really takes, so its speed is only a guess until the answer is there.
+function fuseOn(row) {
+  const cord = svg('path', { d: 'M150 62C148 26 176 40 190 26S214 4 232 12', pathLength: 1 }), glow = svg('circle', { r: 11, class: 'glow' }), tip = svg('circle', { r: 5 });
+  const el = svg('svg', { viewBox: '0 0 240 64', class: 'fuse', 'aria-hidden': 'true' });
+  el.append(cord, glow, tip);
+  row.append(el);
+  const long = cord.getTotalLength();
+  let run = 0;
+  const show = (left, lit) => {
+    const p = cord.getPointAtLength(long * left);
+    cord.setAttribute('stroke-dasharray', `${left} 2`);
+    for (const c of [glow, tip]) { c.setAttribute('cx', p.x + (lit ? Math.random() * 2 : 0)); c.setAttribute('cy', p.y); }
+    glow.setAttribute('r', lit ? 9 + Math.random() * 6 : 0); tip.setAttribute('r', lit ? 5 : 0);
+  };
+  show(1);
+  return {
+    light(guess) {
+      const mine = ++run, t0 = performance.now();
+      const step = (t) => { if (mine !== run) return; show(Math.max(0.05, Math.exp(-(t - t0) / guess)), true); requestAnimationFrame(step); };
+      requestAnimationFrame(step);
+    },
+    out() { run++; show(0); },
+  };
+}
+
+// crackle throws paper and sparks from the middle of an element
+function crackle(el) {
+  thump(0.5, 0.8);
+  if (calm) return;
+  for (let i = 0; i < 34; i++) {
+    const bit = document.createElement('i'), a = Math.random() * 6.283, far = 70 + Math.random() * 130;
+    bit.className = `bit c${i % 4}`;
+    el.append(bit);
+    bit.animate([{ transform: 'translate(0, 0) scale(1.3)', opacity: 1 }, { transform: `translate(${Math.cos(a) * far}px, ${Math.sin(a) * far * 0.8}px) rotate(${a * 200}deg)`, opacity: 1, offset: 0.55 }, { transform: `translate(${Math.cos(a) * far * 1.15}px, ${Math.sin(a) * far * 0.8 + 90}px) rotate(${a * 400}deg)`, opacity: 0 }],
+      { duration: 700 + Math.random() * 600, easing: 'cubic-bezier(0.1, 0.7, 0.4, 1)' }).onfinish = () => bit.remove();
+  }
+}
+
+const GUESS = { taps: 1300, decline: 900, lost: 4500, fake: 300 };
 for (const row of document.querySelectorAll('[data-try]')) {
-  const button = row.querySelector('button'), line = row.querySelector('.outcome'), stamp = row.querySelector('.stamp');
-  button.onclick = () => busy(button, line, async () => {
+  const button = row.querySelector('button'), line = row.querySelector('.outcome'), stamp = row.querySelector('.stamp'), fuse = fuseOn(row);
+  row.start = () => busy(button, line, async () => {
     stamp.className = 'stamp';
-    say(line, 'Trying.');
-    const [ok, text, mark] = await tries[row.dataset.try]();
-    say(line, text, ok ? 'good' : 'bad');
-    stamp.textContent = ok ? mark : 'It broke';
-    stamp.classList.add('down');
+    say(line, 'The fuse is lit.');
+    fuse.light(GUESS[row.dataset.try]);
+    try {
+      const [ok, text, mark] = await tries[row.dataset.try](row);
+      say(line, text, ok ? 'good' : 'bad');
+      stamp.textContent = ok ? mark : 'It broke';
+      stamp.classList.add('down');
+      crackle(row);
+    } finally {
+      fuse.out();
+    }
   });
+  button.onclick = row.start;
 }
 
 // ---------------------------------------------------------------- break payments, then ask why
@@ -236,6 +394,7 @@ async function breakPayments() {
   const r = await call('POST', '/api/eval/incident', { body: { kind: 'payment' }, headers: { 'x-demo-token': demoKey || $('key').value.trim() } });
   if (r.status !== 200) throw new Error(r.status === 403 ? 'That is not the demo key.' : `Could not break payments: ${r.data.message}`);
   $('plug').classList.add('out');
+  $('ops').classList.add('dark'); // the lights go out with the payments
   const at = new Date().toLocaleTimeString('en-GB', { timeZone: zone, hour: '2-digit', minute: '2-digit' });
   $('question').value = `why did checkout errors spike at ${at}?`;
   const shop = await open(1000, 60);
@@ -247,6 +406,7 @@ async function breakPayments() {
     await sleep(400);
   }
   $('plug').classList.remove('out');
+  $('ops').classList.remove('dark');
   say(line, 'Payments are back. The waiting orders are being finished.');
   ask();
   const ended = await Promise.all(orders.map((o) => settled(o, o.token)));
@@ -354,92 +514,185 @@ async function journey(id) {
 }
 
 const lamps = [...document.querySelectorAll('#route li')];
+const runner = Object.assign(document.createElement('i'), { className: 'runner' });
+let steps = [], playing = 0;
 
-// playBack shows the steps with the pauses they really had, and lights the lamp of the service that did each one.
-async function playBack(steps) {
-  const quick = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  let before = 0;
-  for (const li of steps) {
-    const at = parseInt(li.firstChild.textContent, 10), service = li.children[1].textContent;
-    if (!quick) await sleep(Math.min(1500, Math.max(90, at - before))); // steps a few ms apart would be invisible
-    before = at;
-    for (const l of lamps) {
-      l.classList.toggle('now', l.dataset.service === service);
-      if (l.dataset.service === service) l.classList.add('on');
-    }
-    $('journey').append(li);
+// showStep lights the lantern of the service that did step n, and those before it. Later steps wait in the dark.
+function showStep(n) {
+  const now = steps[n - 1]?.children[1].textContent, seen = new Set(steps.slice(0, n).map((li) => li.children[1].textContent));
+  for (const l of lamps) {
+    l.classList.toggle('on', seen.has(l.dataset.service));
+    l.classList.toggle('now', l.dataset.service === now);
+    if (l.dataset.service === now) { runner.style.left = `${l.offsetLeft + l.offsetWidth / 2}px`; runner.style.top = `${l.offsetTop}px`; }
   }
-  lamps.forEach((l) => l.classList.remove('now'));
+  $('route').classList.toggle('running', Boolean(now));
+  steps.forEach((li, i) => { li.classList.toggle('later', i >= n); li.classList.toggle('at', i === n - 1); });
+  $('scrub').value = n;
+}
+
+function onlyService(name) {
+  lamps.forEach((l) => { const on = l.dataset.service === name && !l.classList.contains('only'); l.classList.toggle('only', on); l.firstChild.setAttribute('aria-pressed', on); });
+  const picked = lamps.find((l) => l.classList.contains('only'));
+  $('journey').classList.toggle('picked', Boolean(picked));
+  steps.forEach((li) => li.classList.toggle('other', Boolean(picked) && li.children[1].textContent !== name));
+  if (steps.length) $('scrub-text').textContent = picked ? `${picked.textContent} did ${plural(steps.filter((li) => !li.classList.contains('other')).length, 'step')} of ${steps.length}. Press it again to see all.` : HOW;
+}
+const HOW = $('scrub-text').textContent;
+for (const l of lamps) l.firstChild.onclick = () => onlyService(l.dataset.service);
+$('route').append(runner);
+$('scrub').oninput = () => { playing++; showStep(Number($('scrub').value)); };
+
+// replay collects one request's steps and shows them with the pauses they really had.
+async function replay(trace, status) {
+  const line = $('follow-status'), mine = ++playing;
+  say(line, `${status} Collecting the logs.`);
+  await sleep(1500); // log lines are shipped every half second
+  steps = await journey(trace);
+  if (!steps.length) { say(line, 'Too many orders were followed just now. Try again in a few seconds.', 'bad'); return; }
+  $('journey').replaceChildren(...steps);
+  onlyService(null);
+  $('scrub').max = steps.length;
+  $('scrub-label').hidden = false;
+  say(line, 'Playing it back at the speed it happened.');
+  for (let n = 1; n <= steps.length && mine === playing; n++) {
+    const at = parseInt(steps[n - 1].firstChild.textContent, 10);
+    showStep(n);
+    if (!calm) await sleep(Math.min(1500, Math.max(110, (parseInt(steps[n]?.firstChild.textContent, 10) || at) - at)));
+  }
+  say(line, `${status} It took ${plural(steps.length, 'step')}${steps.length > 1 ? ` in ${seconds(parseInt(steps.at(-1).firstChild.textContent, 10))}` : ''}, found by its correlation id ${trace}.`, 'good');
+}
+
+function clearRoute() {
+  playing++;
+  steps = [];
+  $('journey').replaceChildren();
+  $('scrub-label').hidden = true;
+  onlyService(null);
+  showStep(0);
 }
 
 async function followOne() {
-  const line = $('follow-status'), trace = `trace-${newId()}`; // this prefix asks every service to log the whole request
-  $('journey').replaceChildren();
-  lamps.forEach((l) => l.classList.remove('on', 'now'));
-  say(line, 'Buying a box.');
+  const trace = `trace-${newId()}`;
+  clearRoute();
+  say($('follow-status'), 'Buying a box.');
   const { token, reservation } = await heldBox(trace);
-  const status = await settled((await pay(token, reservation, { trace })).data, token);
-  say(line, `The order is ${status}. Collecting the logs.`);
-  await sleep(1500); // log lines are shipped every half second
-  const steps = await journey(trace);
-  if (steps.length) say(line, 'Playing it back at the speed it happened.');
-  await playBack(steps);
-  say(line, steps.length ? `The order is ${status}. It took ${plural(steps.length, 'step')}, found by its correlation id ${trace}.` : 'Too many orders were followed just now. Try again in a few seconds.', steps.length ? 'good' : 'bad');
+  await replay(trace, `The order is ${await settled((await pay(token, reservation, { trace })).data, token)}.`);
+}
+
+// the buyer you were in the sale was followed all along
+async function followMe() {
+  const { id, status } = myTrace;
+  clearRoute();
+  $('follow-title').scrollIntoView({ behavior: calm ? 'auto' : 'smooth' });
+  await replay(id, status ? `Your order is ${status}.` : 'You were too late, so there is no order.');
 }
 
 // ---------------------------------------------------------------- bonus features
 
-const ME = { lat: 12.9748, lng: 77.6385 };
-const km = (s) => { // great-circle distance from ME
+const START = { lat: 12.9748, lng: 77.6385 }; // Indiranagar
+let here = START;
+const km = (s) => { // great-circle distance from where you are
   const rad = Math.PI / 180, half = (a, b) => Math.sin(((a - b) * rad) / 2) ** 2;
-  return 12742 * Math.asin(Math.sqrt(half(s.lat, ME.lat) + Math.cos(ME.lat * rad) * Math.cos(s.lat * rad) * half(s.lng, ME.lng)));
+  return 12742 * Math.asin(Math.sqrt(half(s.lat, here.lat) + Math.cos(here.lat * rad) * Math.cos(s.lat * rad) * half(s.lng, here.lng)));
 };
 const STORES = [
-  { name: 'Indiranagar', lat: 12.9719, lng: 77.6412, stock: 0 },
-  { name: 'Koramangala', lat: 12.9352, lng: 77.6245, stock: 5 },
-  { name: 'Hebbal', lat: 13.0354, lng: 77.5988, stock: 9 },
+  { name: 'Indiranagar', lat: 12.9719, lng: 77.6412, stock: 0, full: 5 },
+  { name: 'Koramangala', lat: 12.9352, lng: 77.6245, stock: 5, full: 5 },
+  { name: 'Hebbal', lat: 13.0354, lng: 77.5988, stock: 9, full: 9 },
 ];
 
 // The map is drawn from the same coordinates the API gets. Rings show the distance from you.
 const PX = 24; // pixels for a kilometre
-const spot = (s) => [215 + (s.lng - ME.lng) * 108.5 * PX, 235 - (s.lat - ME.lat) * 111.2 * PX];
+const spot = (s) => [215 + (s.lng - START.lng) * 108.5 * PX, 235 - (s.lat - START.lat) * 111.2 * PX];
+const unspot = (x, y) => ({ lng: START.lng + (x - 215) / (108.5 * PX), lat: START.lat - (y - 235) / (111.2 * PX) });
+const map = $('map'), rings = svg('g'), way = svg('path', { class: 'way', pathLength: 1 }), you = svg('g', { class: 'you', tabindex: 0, role: 'button', 'aria-label': 'You. Move with the arrow keys, then press Enter to find a box.' });
+for (const d of [2, 4, 6, 8]) rings.append(svg('circle', { r: d * PX, class: 'ring' }), svg('text', { x: d * PX * 0.766 + 3, y: d * PX * 0.643 + 12, class: 'km' }, `${d} km`));
+you.append(svg('circle', { r: 26, class: 'grab' }), svg('circle', { r: 10, class: 'dot' }), svg('text', { x: 0, y: 30, 'text-anchor': 'middle' }, 'You'));
+map.append(rings, way);
+for (const s of STORES) {
+  const [x, y] = spot(s), g = svg('g', { tabindex: 0, role: 'button' });
+  g.append(svg('circle', { cx: x, cy: y, r: 24, class: 'grab' }), svg('path', { d: `M${x - 13} ${y - 3}h26v14h-26z M${x - 17} ${y - 3}l5-10h24l5 10z` }), svg('text', { x: x + 22, y: y - 1 }), svg('text', { x: x + 22, y: y + 15, class: 'far' }));
+  if (x > 260) g.querySelectorAll('text').forEach((t) => { t.setAttribute('x', x - 22); t.setAttribute('text-anchor', 'end'); });
+  g.onclick = () => mapWork(() => refill(s));
+  g.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); g.onclick(); } };
+  s.el = g;
+  map.append(g);
+}
+map.append(you);
+
 function drawMap(picked) {
-  const el = (name, attrs, text) => {
-    const e = document.createElementNS('http://www.w3.org/2000/svg', name);
-    for (const k in attrs) e.setAttribute(k, attrs[k]);
-    if (text) e.textContent = text;
-    return e;
-  };
-  const [x, y] = spot(ME), out = [];
-  for (const d of [2, 4, 6, 8]) out.push(el('circle', { cx: x, cy: y, r: d * PX, class: 'ring' }), el('text', { x: x + d * PX * 0.766 + 3, y: y + d * PX * 0.643 + 12, class: 'km' }, `${d} km`));
-  if (picked) { const [px, py] = spot(picked); out.push(el('path', { d: `M${px} ${py}Q${(px + x) / 2 - 60} ${(py + y) / 2} ${x} ${y}`, class: 'way', pathLength: 1 })); }
+  const [x, y] = spot(here);
+  rings.setAttribute('transform', `translate(${x} ${y})`);
+  you.setAttribute('transform', `translate(${x} ${y})`);
   for (const s of STORES) {
-    const [sx, sy] = spot(s), g = el('g', { class: `store ${s.stock ? 'full' : 'empty'} ${s === picked ? 'picked' : ''}` });
-    const near = s.name === 'Indiranagar', tx = near ? sx + 22 : sx - 20;
-    g.append(el('path', { d: `M${sx - 13} ${sy - 3}h26v14h-26z M${sx - 17} ${sy - 3}l5-10h24l5 10z` }), el('text', { x: tx, y: sy + 4, 'text-anchor': near ? 'start' : 'end' }, `${s.name}: ${s.stock || 'none'}`));
-    out.push(g);
+    s.el.setAttribute('class', `store ${s.stock ? 'full' : 'empty'} ${s === picked ? 'picked' : ''}`);
+    s.el.setAttribute('aria-label', `${s.name}, ${plural(s.stock, 'box', 'boxes')}. Press to ${s.stock ? 'empty' : 'fill'} it.`);
+    const [name, far] = s.el.querySelectorAll('text');
+    name.textContent = `${s.name}: ${s.stock || 'empty'}`;
+    far.textContent = `${km(s).toFixed(1)} km`;
   }
-  out.push(el('circle', { cx: x, cy: y, r: 7, class: 'me' }), el('text', { x: x - 12, y: y - 8, class: 'you', 'text-anchor': 'end' }, 'You'));
-  $('map').replaceChildren(...out);
+  way.removeAttribute('d');
+  if (!picked) return;
+  const [px, py] = spot(picked), bend = Math.hypot(px - x, py - y) * 0.25;
+  way.replaceWith(way); // starts its animation again
+  way.setAttribute('d', `M${px} ${py}Q${(px + x) / 2 - bend} ${(py + y) / 2} ${x} ${y}`);
 }
 drawMap();
 
+// The three stores are real ones on the server, opened when the map is first used. Every box you find is held for you,
+// so the shelves really get emptier.
+let town = null, mapBusy = false;
+const buyersLeft = () => town?.tokens.length;
+const shelve = (s, users = 1) => open(s.stock, users, { product_id: town.product_id, store_id: s.id, lat: s.lat, lng: s.lng });
+async function openStores() {
+  if (buyersLeft()) return;
+  const run = newId().slice(0, 8);
+  town = { product_id: `diya-set-${run}`, tokens: [] };
+  for (const s of STORES) s.id = `${s.name.toLowerCase()}-${run}`;
+  town.tokens = (await Promise.all(STORES.map((s, i) => shelve(s, i ? 1 : 25))))[0].tokens;
+}
+async function mapWork(work) {
+  if (mapBusy) return;
+  mapBusy = true;
+  map.classList.add('wait');
+  await busy($('nearest'), $('nearest-status'), work);
+  map.classList.remove('wait');
+  mapBusy = false;
+}
+async function refill(s) {
+  await openStores();
+  s.stock = s.stock ? 0 : s.full;
+  await shelve(s);
+  await findNearest();
+}
 async function findNearest() {
   drawMap();
-  const run = newId().slice(0, 8), product_id = `diya-set-${run}`;
-  let token;
-  for (const s of STORES) token = (await open(s.stock, 1, { product_id, store_id: `${s.name.toLowerCase()}-${run}`, lat: s.lat, lng: s.lng })).tokens[0];
-  const r = await call('POST', '/api/cart/reserve-nearest', { token, body: { product_id, qty: 1, lat: ME.lat, lng: ME.lng } });
-  $('stores').replaceChildren(...STORES.map((s) => {
-    const li = document.createElement('li');
-    li.classList.toggle('picked', r.data.store_id === `${s.name.toLowerCase()}-${run}`);
-    li.append(s.name, ...[plural(s.stock, 'box', 'boxes'), `${km(s).toFixed(1)} km`].map((t) => Object.assign(document.createElement('span'), { textContent: t })));
-    return li;
-  }));
-  const picked = STORES.find((s) => r.data.store_id === `${s.name.toLowerCase()}-${run}`);
+  await openStores();
+  const r = await call('POST', '/api/cart/reserve-nearest', { token: town.tokens.pop(), body: { product_id: town.product_id, qty: 1, ...here } });
+  const picked = STORES.find((s) => r.data.store_id === s.id);
+  if (picked) picked.stock--;
   drawMap(picked);
-  say($('nearest-status'), picked ? `Your box comes from ${picked.name}, ${r.data.distance_km.toFixed(1)} km away.` : `No store could help: ${r.data.message}`, picked ? 'good' : 'bad');
+  const passed = picked && STORES.filter((s) => km(s) < km(picked)).map((s) => s.name);
+  say($('nearest-status'), picked ? `Your box comes from ${picked.name}, ${r.data.distance_km.toFixed(1)} km away.${passed.length ? ` ${passed.join(' and ')} ${passed.length > 1 ? 'are' : 'is'} closer, but empty.` : ''}` : STORES.some((s) => s.stock) ? `No box was found: ${r.data.message}` : 'Every store is empty. Press one to fill it.', picked ? 'good' : 'bad');
 }
+
+you.onpointerdown = (e) => { if (mapBusy) return; you.setPointerCapture(e.pointerId); you.classList.add('held'); e.preventDefault(); };
+you.onpointermove = (e) => {
+  if (!you.classList.contains('held')) return;
+  const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(map.getScreenCTM().inverse());
+  here = unspot(Math.min(400, Math.max(20, p.x)), Math.min(385, Math.max(35, p.y)));
+  drawMap();
+};
+you.onpointerup = you.onpointercancel = () => { if (you.classList.contains('held')) { you.classList.remove('held'); mapWork(findNearest); } };
+you.onkeydown = (e) => {
+  const by = { ArrowLeft: [-12, 0], ArrowRight: [12, 0], ArrowUp: [0, -12], ArrowDown: [0, 12] }[e.key];
+  if (e.key === 'Enter' || by) e.preventDefault();
+  if (e.key === 'Enter') mapWork(findNearest);
+  if (!by || mapBusy) return;
+  const [x, y] = spot(here);
+  here = unspot(Math.min(400, Math.max(20, x + by[0])), Math.min(385, Math.max(35, y + by[1])));
+  drawMap();
+};
 
 async function suggestReorder() {
   const line = $('restock-status');
@@ -448,16 +701,18 @@ async function suggestReorder() {
   const s = r.data.suggestions?.find((x) => x.product_id === lastSale.product_id);
   if (!s?.velocity_per_min) throw new Error('The sales figures are still on their way. Try again in a second.');
   say(line, `${s.name}: ${plural(s.available, 'box', 'boxes')} left, selling ${s.velocity_per_min} a minute. Order ${s.suggested_restock_qty} to last the next hour.`, 'good');
+  $('pile').replaceChildren(...Array.from({ length: Math.min(400, s.suggested_restock_qty) }, (_, i) => { const box = document.createElement('i'); box.style.animationDelay = `${i * 6}ms`; return box; }));
 }
 
 // ---------------------------------------------------------------- wiring
 
-const preview = () => { headline(wanted()); setStage(wanted()); };
-$('boxes').oninput = $('buyers').oninput = preview;
-$('sale-form').onsubmit = (e) => { e.preventDefault(); busy($('start'), $('sale-status'), runSale); };
+const preview = () => { const w = wanted(); $('boxes-n').textContent = w.boxes; $('buyers-n').textContent = w.buyers; headline(w); setStage(w); };
+$('boxes').oninput = $('buyers').oninput = () => { if (!$('start').disabled) preview(); };
+$('me-steps').onclick = () => busy($('me-steps'), $('follow-status'), followMe);
+$('sale-form').onsubmit = (e) => { e.preventDefault(); busy($('start'), $('sale-status'), runSale).then(() => { $('boxes').disabled = $('buyers').disabled = $('me-other').disabled = false; }); };
 $('break-form').onsubmit = (e) => { e.preventDefault(); busy($('break'), $('break-status'), breakPayments); };
 $('ask-form').onsubmit = (e) => { e.preventDefault(); busy($('ask'), $('answer'), ask); };
 $('follow').onclick = () => busy($('follow'), $('follow-status'), followOne);
-$('nearest').onclick = () => busy($('nearest'), $('nearest-status'), findNearest);
+$('nearest').onclick = () => mapWork(findNearest);
 $('restock').onclick = () => busy($('restock'), $('restock-status'), suggestReorder);
 preview();

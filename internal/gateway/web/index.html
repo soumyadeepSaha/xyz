@@ -27,17 +27,18 @@
   <main class="wrap front" id="main">
     <div class="pitch">
       <h1><span id="want">500 people want 50 boxes.</span> <span id="get">Exactly 50 will get one.</span></h1>
-      <p>Press start and your browser plays every buyer at the same moment, through the same public API the tests use. Every firework is one paid order.</p>
+      <p>Pick yourself in the crowd and press start. Your browser plays every buyer at the same moment through the public API. Every firework is one paid order.</p>
       <form id="sale-form" class="demo-only">
-        <label>Boxes <input id="boxes" type="number" min="1" max="200" value="50" required></label>
-        <label>Buyers <input id="buyers" type="number" min="1" max="1000" value="500" required></label>
+        <label for="boxes"><output id="boxes-n">50</output> boxes <input id="boxes" type="range" min="1" max="200" value="50"></label>
+        <label for="buyers"><output id="buyers-n">500</output> buyers <input id="buyers" type="range" min="10" max="1000" step="10" value="500"></label>
         <button id="start">Start the sale</button>
+        <button type="button" id="sound" class="quiet" aria-pressed="false">Turn sound on</button>
       </form>
       <p class="demo-off">The demo is switched off on this server. Start it with EVAL_ENABLED=true to run a sale here.</p>
       <p id="sale-status" class="status" role="status"></p>
     </div>
     <div class="scene">
-      <div id="stage" class="stage"></div>
+      <div id="stage" class="stage"><p id="tip" class="tip" hidden></p></div>
       <p class="counts">
         <span><strong id="left-count">50</strong> on the shelf</span>
         <span><strong id="n-waiting">0</strong> told to wait</span>
@@ -45,6 +46,11 @@
         <span><strong id="n-bought">0</strong> bought</span>
         <span><strong id="n-late">0</strong> too late</span>
       </p>
+      <div class="me demo-only">
+        <p id="me" role="status"></p>
+        <button type="button" id="me-other" class="quiet">Be someone else</button>
+        <button type="button" id="me-steps" hidden>See every step of yours</button>
+      </div>
     </div>
   </main>
 </div>
@@ -60,8 +66,8 @@
           <circle cx="120" cy="104" r="17" fill="#ffc21a"/>
           <path d="M112 170V108a11 11 0 0 1 22 0v26l24 5a14 14 0 0 1 11 16l-3 15z" fill="#fff3d6" stroke="#1b1d4d" stroke-width="5" stroke-linejoin="round"/>
         </svg>
-        <h3>Tap Pay five times at once</h3><p>Five identical requests race each other. The buyer must be charged once.</p>
-        <button type="button">Tap five times</button><p class="outcome" role="status"></p><b class="stamp" aria-hidden="true"></b>
+        <h3>Tap Pay again and again</h3><p>Every tap sends the same payment. You have three seconds, and must be charged once.</p>
+        <button type="button">Pay now</button><p class="outcome" role="status"></p><b class="stamp" aria-hidden="true"></b>
       </li>
       <li data-try="decline">
         <svg viewBox="0 0 240 170" aria-hidden="true">
@@ -101,16 +107,17 @@
     <h2 id="follow-title">Follow one order</h2>
     <p>A purchase passes through six services. This buys one box and shows every step it took, read back from their logs.</p>
     <button type="button" id="follow">Buy one and follow it</button>
-    <ol class="lamps" id="route" aria-hidden="true">
-      <li data-service="gateway">Gateway</li><li data-service="inventory">Inventory</li><li data-service="checkout">Checkout</li>
-      <li data-service="payment-mock">Payment</li><li data-service="catalog">Catalog</li><li data-service="notification">Notification</li>
+    <ol class="lamps" id="route">
+      <li data-service="gateway"><button type="button">Gateway</button></li><li data-service="inventory"><button type="button">Inventory</button></li><li data-service="checkout"><button type="button">Checkout</button></li>
+      <li data-service="payment-mock"><button type="button">Payment</button></li><li data-service="catalog"><button type="button">Catalog</button></li><li data-service="notification"><button type="button">Notification</button></li>
     </ol>
     <p id="follow-status" class="status" role="status"></p>
+    <label id="scrub-label" class="scrub" hidden><span id="scrub-text">Drag to move through the order, or press a lantern to see its part.</span><input id="scrub" type="range" min="1" value="1"></label>
     <ol id="journey" class="steps"></ol>
   </div>
 </section>
 
-<section class="band paper" aria-labelledby="ops-title">
+<section class="band paper" id="ops" aria-labelledby="ops-title">
   <div class="wrap ops">
     <div class="break">
       <h2 id="ops-title">Break payments, then ask why</h2>
@@ -139,17 +146,17 @@
   <div class="wrap extras">
     <div>
       <h2>When the nearest shelf is empty</h2>
-      <p>You are in Indiranagar, and the store around the corner has nothing left.</p>
+      <p>Drag yourself anywhere on the map. You get the nearest box that exists, held for you. Press a store to empty or fill it.</p>
       <button type="button" id="nearest">Find me a box</button>
       <p id="nearest-status" class="status" role="status"></p>
-      <ol id="stores" class="stores"></ol>
     </div>
-    <svg id="map" class="map" viewBox="0 0 420 400" aria-hidden="true"></svg>
+    <svg id="map" class="map" viewBox="0 0 420 400" role="group" aria-label="Map of three stores and you"></svg>
     <div class="reorder">
       <h2>What to reorder</h2>
       <p>Suggestions come from how fast each product is really selling. Run the sale above first.</p>
       <button type="button" id="restock">Suggest a reorder</button>
       <p id="restock-status" class="status" role="status"></p>
+      <div id="pile" class="pile" aria-hidden="true"></div>
     </div>
   </div>
 </section>
