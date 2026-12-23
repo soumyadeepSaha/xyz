@@ -1,4 +1,6 @@
-// The judges' page. It has no special access: every button calls the public API, like any other client.
+// The judges' page. It has no special access: every button calls the public API, like any other client. What the night
+// outside the shop looks like is in scene.js; it only draws what happens here.
+const { createScene } = await import(document.body.dataset.scene);
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const newId = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -93,22 +95,12 @@ function headline({ boxes, buyers }, sold) {
   $('get').textContent = `Exactly ${winners} ${over ? 'got' : 'will get'} one.`;
 }
 
-// drawStage draws one square per box and one dot per buyer, and moves them as answers come in. Where a buyer
-// stands in the crowd is random.
-function drawStage({ boxes, buyers }) {
-  const make = (parent, cls, n, columns) => {
-    parent.style.setProperty('--columns', columns);
-    parent.replaceChildren(...Array.from({ length: n }, () => Object.assign(document.createElement('i'), { className: cls })));
-    return [...parent.children];
-  };
-  const slots = make($('shelf'), 'slot', boxes, boxes <= 60 ? 10 : 16);
-  $('shelf').style.setProperty('--headroom', boxes <= 60 ? '1.5rem' : '0.35rem');
-  const people = make($('crowd'), 'person', buyers, Math.max(12, Math.ceil(Math.sqrt(buyers * 1.45))));
-  for (let i = people.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [people[i], people[j]] = [people[j], people[i]];
-  }
-  const counts = { bought: 0, holding: 0, waiting: 0, late: 0 };
+const scene = createScene($('night'), $('stage'));
+
+// setStage fills the shelf and calls the crowd, then keeps the counts and the picture in step with the answers.
+function setStage({ boxes, buyers }) {
+  scene.reset(boxes, buyers);
+  const states = [], counts = { bought: 0, holding: 0, waiting: 0, late: 0 };
   let left = boxes;
   const show = () => {
     for (const k in counts) $(`n-${k}`).textContent = counts[k];
@@ -117,15 +109,16 @@ function drawStage({ boxes, buyers }) {
   show();
   return {
     person(i, state) {
-      const before = people[i].classList[1];
-      if (before === state) return;
-      if (before) counts[before]--;
+      if (states[i] === state) return;
+      if (states[i]) counts[states[i]]--;
       counts[state]++;
-      people[i].className = `person ${state}`;
+      states[i] = state;
+      scene.person(i, state);
+      if (state === 'bought') scene.launch(i);
       show();
     },
-    take() { left--; slots[left]?.classList.add('taken'); show(); },
-    putBack() { slots[left]?.classList.remove('taken'); left++; show(); },
+    take(i) { left--; scene.take(i); show(); },
+    putBack() { left++; scene.putBack(); show(); },
   };
 }
 
@@ -133,16 +126,19 @@ async function runSale() {
   const want = wanted();
   const line = $('sale-status');
   headline(want);
-  const stage = drawStage(want);
+  const stage = setStage(want);
   say(line, 'Filling the shelf and calling the buyers.');
   const shop = await open(want.boxes, want.buyers);
   const holders = [], waited = new Set();
   let answered = 0, refused = 0;
   const started = performance.now();
+  scene.rush();
+  const counts = document.querySelector('.counts'); // on a phone the shop is below the button
+  if (counts.getBoundingClientRect().bottom > innerHeight) counts.scrollIntoView({ block: 'end', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
   await Promise.all(shop.tokens.map(async (token, i) => {
     const r = await reserve(shop, token, () => { waited.add(i); stage.person(i, 'waiting'); });
     if (r.status === 200) {
-      stage.take();
+      stage.take(i);
       stage.person(i, 'holding');
       holders.push({ i, token, reservation: r.data.reservation_id });
     } else {
@@ -152,6 +148,7 @@ async function runSale() {
     say(line, `${++answered} of ${want.buyers} buyers have their answer.`);
   }));
   const took = performance.now() - started;
+  scene.calm();
   say(line, `${plural(holders.length, 'buyer holds', 'buyers hold')} a box. Now they pay.`);
   await Promise.all(holders.map(async (h) => {
     const r = await pay(h.token, h.reservation);
@@ -161,6 +158,7 @@ async function runSale() {
   }));
   const s = await shelfCount(shop);
   headline(want, s.sold);
+  scene.finale(String(s.sold), `sold, ${s.oversold} oversold`); // the database's own numbers
   const polite = waited.size ? ` ${plural(waited.size, 'buyer was', 'buyers were')} asked to wait a moment first.` : '';
   const trouble = refused ? ` ${plural(refused, 'buyer')} got an error instead of an answer.` : '';
   say(line, `The database counts ${s.sold} sold, ${s.available} left and ${s.oversold} oversold. All ${want.buyers} answers took ${seconds(took)}.${polite}${trouble}`,
@@ -171,7 +169,8 @@ let lastSale;
 
 // ---------------------------------------------------------------- try to cheat it
 
-// Each try gets its own shelf with one box and one buyer who already holds it. It returns [passed, sentence].
+// Each try gets its own shelf with one box and one buyer who already holds it. It returns [passed, sentence,
+// what the stamp on the packet says].
 async function heldBox(trace) {
   const shop = await open(1, 1);
   const r = await reserve(shop, shop.tokens[0], undefined, trace);
@@ -185,7 +184,7 @@ const tries = {
     const key = newId();
     const answers = await Promise.all(Array.from({ length: 5 }, () => pay(token, reservation, { key })));
     const orders = new Set(answers.filter((a) => a.status === 200).map((a) => a.data.id));
-    return [orders.size === 1, `${plural(answers.length, 'answer')}, ${plural(orders.size, 'order')}. Every tap got the same order back.`];
+    return [orders.size === 1, `${plural(answers.length, 'answer')}, ${plural(orders.size, 'order')}. Every tap got the same order back.`, 'Charged once'];
   },
   async decline() {
     const { shop, token, reservation } = await heldBox();
@@ -193,13 +192,13 @@ const tries = {
     const status = await settled((await pay(token, reservation, { simulate: 'decline' })).data, token);
     const took = performance.now() - started;
     const { available } = await shelfCount(shop);
-    return [status === 'FAILED' && available === 1, `The order ended as ${status} after ${seconds(took)}, and ${plural(available, 'box is', 'boxes are')} back on the shelf.`];
+    return [status === 'FAILED' && available === 1, `The order ended as ${status} after ${seconds(took)}, and ${plural(available, 'box is', 'boxes are')} back on the shelf.`, 'Back on sale'];
   },
   async lost() {
     const { token, reservation } = await heldBox();
     const started = performance.now();
     const status = await settled((await pay(token, reservation, { simulate: 'lost_webhook' })).data, token);
-    return [status === 'CONFIRMED', `The order was ${status} after ${seconds(performance.now() - started)}, because checkout asked the provider itself.`];
+    return [status === 'CONFIRMED', `The order was ${status} after ${seconds(performance.now() - started)}, because checkout asked the provider itself.`, 'Found anyway'];
   },
   async fake() {
     const { token, reservation } = await heldBox();
@@ -207,16 +206,19 @@ const tries = {
     const signature = `t=${Math.floor(Date.now() / 1000)},v1=${newId()}${newId()}`;
     const r = await call('POST', '/api/payments/webhook', { body: { id: `evt_${newId()}`, type: 'payment.succeeded', data: { order_id: order.id } }, headers: { 'x-signature': signature } });
     const { status } = (await call('GET', `/api/orders/${order.id}`, { token })).data;
-    return [r.status === 400 && status === 'PENDING_PAYMENT', `Refused with ${r.status}: the signature is wrong. The order is still ${status}.`];
+    return [r.status === 400 && status === 'PENDING_PAYMENT', `Refused with ${r.status}: the signature is wrong. The order is still ${status}.`, 'Refused'];
   },
 };
 
 for (const row of document.querySelectorAll('[data-try]')) {
-  const button = row.querySelector('button'), line = row.querySelector('.outcome');
+  const button = row.querySelector('button'), line = row.querySelector('.outcome'), stamp = row.querySelector('.stamp');
   button.onclick = () => busy(button, line, async () => {
+    stamp.className = 'stamp';
     say(line, 'Trying.');
-    const [ok, text] = await tries[row.dataset.try]();
+    const [ok, text, mark] = await tries[row.dataset.try]();
     say(line, text, ok ? 'good' : 'bad');
+    stamp.textContent = ok ? mark : 'It broke';
+    stamp.classList.add('down');
   });
 }
 
@@ -233,6 +235,7 @@ async function breakPayments() {
   const line = $('break-status');
   const r = await call('POST', '/api/eval/incident', { body: { kind: 'payment' }, headers: { 'x-demo-token': demoKey || $('key').value.trim() } });
   if (r.status !== 200) throw new Error(r.status === 403 ? 'That is not the demo key.' : `Could not break payments: ${r.data.message}`);
+  $('plug').classList.add('out');
   const at = new Date().toLocaleTimeString('en-GB', { timeZone: zone, hour: '2-digit', minute: '2-digit' });
   $('question').value = `why did checkout errors spike at ${at}?`;
   const shop = await open(1000, 60);
@@ -243,6 +246,7 @@ async function breakPayments() {
     say(line, `Payments are down. ${plural(orders.length, 'order is', 'orders are')} accepted and waiting. ${Math.ceil((end - Date.now()) / 1000)} s left.`);
     await sleep(400);
   }
+  $('plug').classList.remove('out');
   say(line, 'Payments are back. The waiting orders are being finished.');
   ask();
   const ended = await Promise.all(orders.map((o) => settled(o, o.token)));
@@ -349,16 +353,37 @@ async function journey(id) {
   });
 }
 
+const lamps = [...document.querySelectorAll('#route li')];
+
+// playBack shows the steps with the pauses they really had, and lights the lamp of the service that did each one.
+async function playBack(steps) {
+  const quick = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let before = 0;
+  for (const li of steps) {
+    const at = parseInt(li.firstChild.textContent, 10), service = li.children[1].textContent;
+    if (!quick) await sleep(Math.min(1500, Math.max(90, at - before))); // steps a few ms apart would be invisible
+    before = at;
+    for (const l of lamps) {
+      l.classList.toggle('now', l.dataset.service === service);
+      if (l.dataset.service === service) l.classList.add('on');
+    }
+    $('journey').append(li);
+  }
+  lamps.forEach((l) => l.classList.remove('now'));
+}
+
 async function followOne() {
   const line = $('follow-status'), trace = `trace-${newId()}`; // this prefix asks every service to log the whole request
   $('journey').replaceChildren();
+  lamps.forEach((l) => l.classList.remove('on', 'now'));
   say(line, 'Buying a box.');
   const { token, reservation } = await heldBox(trace);
   const status = await settled((await pay(token, reservation, { trace })).data, token);
   say(line, `The order is ${status}. Collecting the logs.`);
   await sleep(1500); // log lines are shipped every half second
   const steps = await journey(trace);
-  $('journey').replaceChildren(...steps);
+  if (steps.length) say(line, 'Playing it back at the speed it happened.');
+  await playBack(steps);
   say(line, steps.length ? `The order is ${status}. It took ${plural(steps.length, 'step')}, found by its correlation id ${trace}.` : 'Too many orders were followed just now. Try again in a few seconds.', steps.length ? 'good' : 'bad');
 }
 
@@ -375,7 +400,32 @@ const STORES = [
   { name: 'Hebbal', lat: 13.0354, lng: 77.5988, stock: 9 },
 ];
 
+// The map is drawn from the same coordinates the API gets. Rings show the distance from you.
+const PX = 24; // pixels for a kilometre
+const spot = (s) => [215 + (s.lng - ME.lng) * 108.5 * PX, 235 - (s.lat - ME.lat) * 111.2 * PX];
+function drawMap(picked) {
+  const el = (name, attrs, text) => {
+    const e = document.createElementNS('http://www.w3.org/2000/svg', name);
+    for (const k in attrs) e.setAttribute(k, attrs[k]);
+    if (text) e.textContent = text;
+    return e;
+  };
+  const [x, y] = spot(ME), out = [];
+  for (const d of [2, 4, 6, 8]) out.push(el('circle', { cx: x, cy: y, r: d * PX, class: 'ring' }), el('text', { x: x + d * PX * 0.766 + 3, y: y + d * PX * 0.643 + 12, class: 'km' }, `${d} km`));
+  if (picked) { const [px, py] = spot(picked); out.push(el('path', { d: `M${px} ${py}Q${(px + x) / 2 - 60} ${(py + y) / 2} ${x} ${y}`, class: 'way', pathLength: 1 })); }
+  for (const s of STORES) {
+    const [sx, sy] = spot(s), g = el('g', { class: `store ${s.stock ? 'full' : 'empty'} ${s === picked ? 'picked' : ''}` });
+    const near = s.name === 'Indiranagar', tx = near ? sx + 22 : sx - 20;
+    g.append(el('path', { d: `M${sx - 13} ${sy - 3}h26v14h-26z M${sx - 17} ${sy - 3}l5-10h24l5 10z` }), el('text', { x: tx, y: sy + 4, 'text-anchor': near ? 'start' : 'end' }, `${s.name}: ${s.stock || 'none'}`));
+    out.push(g);
+  }
+  out.push(el('circle', { cx: x, cy: y, r: 7, class: 'me' }), el('text', { x: x - 12, y: y - 8, class: 'you', 'text-anchor': 'end' }, 'You'));
+  $('map').replaceChildren(...out);
+}
+drawMap();
+
 async function findNearest() {
+  drawMap();
   const run = newId().slice(0, 8), product_id = `diya-set-${run}`;
   let token;
   for (const s of STORES) token = (await open(s.stock, 1, { product_id, store_id: `${s.name.toLowerCase()}-${run}`, lat: s.lat, lng: s.lng })).tokens[0];
@@ -387,6 +437,7 @@ async function findNearest() {
     return li;
   }));
   const picked = STORES.find((s) => r.data.store_id === `${s.name.toLowerCase()}-${run}`);
+  drawMap(picked);
   say($('nearest-status'), picked ? `Your box comes from ${picked.name}, ${r.data.distance_km.toFixed(1)} km away.` : `No store could help: ${r.data.message}`, picked ? 'good' : 'bad');
 }
 
@@ -401,7 +452,7 @@ async function suggestReorder() {
 
 // ---------------------------------------------------------------- wiring
 
-const preview = () => { headline(wanted()); drawStage(wanted()); };
+const preview = () => { headline(wanted()); setStage(wanted()); };
 $('boxes').oninput = $('buyers').oninput = preview;
 $('sale-form').onsubmit = (e) => { e.preventDefault(); busy($('start'), $('sale-status'), runSale); };
 $('break-form').onsubmit = (e) => { e.preventDefault(); busy($('break'), $('break-status'), breakPayments); };

@@ -1,7 +1,9 @@
 package gateway
 
 import (
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"mime"
 	"net/http"
 	"path"
@@ -25,6 +27,19 @@ func onOff(b bool) string {
 	return "off"
 }
 
+// assetVersion changes whenever a style or script does, so a browser never combines a new page with old ones.
+func assetVersion() string {
+	h := sha256.New()
+	for _, f := range []string{"app.css", "app.js", "scene.js"} {
+		b, err := web.ReadFile("web/" + f)
+		if err != nil {
+			panic(err) // embedded at build time
+		}
+		h.Write(b)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:10]
+}
+
 func renderPage(cfg config.Config) []byte {
 	b, err := web.ReadFile("web/index.html")
 	if err != nil {
@@ -32,7 +47,7 @@ func renderPage(cfg config.Config) []byte {
 	}
 	return []byte(strings.NewReplacer(
 		"{{demo}}", onOff(cfg.EvalEnabled), "{{incident}}", onOff(cfg.EvalEnabled && cfg.DemoToken != ""),
-		"{{zone}}", cfg.OpsTimezone, "{{repo}}", cfg.RepoURL,
+		"{{zone}}", cfg.OpsTimezone, "{{repo}}", cfg.RepoURL, "{{v}}", assetVersion(),
 	).Replace(string(b)))
 }
 
