@@ -4,7 +4,7 @@
 # Everything below is on the free plan: 0.1 CPU and 512 MB for the app, 25 MB and 50 connections for Redis. That is enough
 # for every check, not for 3,000 requests a second. The app sleeps after 15 quiet minutes and needs about a minute to
 # wake up; the free database is deleted after 30 days. Paid sizes that suit it better: 1c-2g, 256mb and 0.5c-1g, with
-# REDIS_POOL=200, FLASH_ADMIT_PER_SEC=100 and without the three settings marked "free plan".
+# REDIS_POOL=200, FLASH_ADMIT_PER_SEC=100 and without the settings marked "free plan".
 # After it is live: blinkut verify https://<your-url>
 # Region: Singapore is the closest to India. Render cannot move a service or database later.
 services:
@@ -28,6 +28,11 @@ services:
       - { key: DB_MAX_CONNS, value: "40" }       # free plan
       - { key: OPS_LOG_MAXLEN, value: "5000" }   # free plan
       - { key: GOMEMLIMIT, value: 400MiB }       # free plan
+      # Less work beside the buyers' requests: 4 event partitions, one thread, memory clean-up only when it is needed.
+      # On this plan's limits that brought the p95 at 250 requests/s from about 2.7 s to 0.7-1.3 s.
+      - { key: EVENT_PARTITIONS, value: "4" }    # free plan
+      - { key: GOMAXPROCS, value: "1" }          # free plan
+      - { key: GOGC, value: "400" }              # free plan
       # Render sits behind Cloudflare, which overwrites this header; X-Forwarded-For can be forged by callers.
       - { key: CLIENT_IP_HEADER, value: CF-Connecting-IP }
       # Password for POST /api/eval/incident (AI ops demo). Read it in the dashboard; keep it to yourself.

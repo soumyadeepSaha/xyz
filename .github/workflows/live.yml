@@ -7,7 +7,7 @@ on:
       site: { description: "Address of the site", default: "https://blinkut-flash-sale-5c3a.onrender.com" }
   push:
     branches: [main]
-    paths: [".github/workflows/live.yml"]
+    paths: [".github/workflows/live.yml", "render.yaml"]
 jobs:
   live:
     runs-on: ubuntu-latest
