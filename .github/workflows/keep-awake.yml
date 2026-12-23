@@ -1,0 +1,19 @@
+# The free server sleeps after 15 minutes without a visitor, and the first visitor after that gets an error page for about
+# half a minute. This visits it every 10 minutes. GitHub can start a timed run late, so open the site yourself before a demo.
+# A red run means that the site stayed down for more than three minutes.
+name: keep awake
+on:
+  schedule: [{ cron: "4-59/10 * * * *" }] # not on the hour, when GitHub is busiest
+  push:
+    branches: [main]
+    paths: [".github/workflows/keep-awake.yml"]
+permissions: {}
+concurrency: keep-awake
+jobs:
+  visit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - run: >
+          curl -fsS --max-time 60 --retry 20 --retry-delay 10 --retry-max-time 200 --retry-all-errors
+          -w '\nanswered %{http_code} in %{time_total} s\n' https://blinkut-flash-sale-5c3a.onrender.com/ready
