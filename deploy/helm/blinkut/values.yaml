@@ -10,11 +10,12 @@ databaseUrl: postgres://postgres:postgres@blinkut-postgres:5432/blinkut
 redisUrl: redis://blinkut-redis:6379
 evalEnabled: true
 opsTimezone: Asia/Kolkata
+ai: { format: openai, baseUrl: "", model: "", dailyLimit: 200 } # any provider; empty = the copilot answers by rules
 secrets:
   jwtSecret: change-me
   internalJwtSecret: change-me-too
   paymentWebhookSecret: whsec_aiopen_r2_test
-  anthropicApiKey: ""
+  aiApiKey: ""
   demoToken: "" # turns on POST /api/eval/incident for whoever knows it
 
 # dbConns is the most database connections one copy may open. With every service at its largest they add up to 315, which

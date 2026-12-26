@@ -22,7 +22,11 @@ x-app: &app
     OPS_URL: http://ops-copilot:8085
     NOTIFICATION_URL: http://notification:8086
     PUBLIC_WEBHOOK_URL: http://gateway:8080/api/payments/webhook
-    ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    AI_API_FORMAT: ${AI_API_FORMAT:-openai}
+    AI_BASE_URL: ${AI_BASE_URL:-}
+    AI_API_KEY: ${AI_API_KEY:-}
+    AI_MODEL: ${AI_MODEL:-}
+    AI_DAILY_LIMIT: ${AI_DAILY_LIMIT:-200}
     OPS_TIMEZONE: ${OPS_TIMEZONE:-Asia/Kolkata}
 
 services:

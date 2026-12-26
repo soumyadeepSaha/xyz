@@ -426,7 +426,11 @@ async function ask() {
   }
   const cause = Object.assign(document.createElement('p'), { className: 'cause' });
   cause.append(bold(r.data.headline));
-  box.replaceChildren(cause, ...paragraphs(r.data.answer.replace(/\*\*Most likely cause:\*\*.*\n?/, '')));
+  box.replaceChildren(cause, ...paragraphs(r.data.answer.replace(/\*\*Most likely cause:\*\*.*\n?/, ''), r.data.sample_traces ?? []));
+  const by = document.createElement('p');
+  by.className = 'by';
+  by.textContent = r.data.mode === 'ai' ? `Found by rules, then looked into and worded by ${r.data.model}.` : 'Worked out by rules from the logs and metrics, without an AI model.';
+  box.append(by);
   if (r.data.nearest_spike) {
     const again = Object.assign(document.createElement('button'), { type: 'button', textContent: `Ask about ${r.data.nearest_spike.at} instead` });
     again.onclick = () => { $('question').value = r.data.nearest_spike.question; ask(); };
@@ -438,11 +442,12 @@ const bold = (text) => Object.assign(document.createElement('strong'), { textCon
 
 // paragraphs turns the answer's light markdown (**bold**, `id`, "- item") into elements. Text is only ever added
 // as text, so nothing in a log line can become HTML.
-function paragraphs(text) {
+function paragraphs(text, ids = []) {
   const inline = (s) => s.split(/(\*\*.+?\*\*|`[^`]+`)/).filter(Boolean).map((part) => {
     if (part.startsWith('**')) return bold(part.slice(2, -2));
     if (!part.startsWith('`')) return document.createTextNode(part);
     const id = part.slice(1, -1);
+    if (!ids.includes(id) && !/^(trace-[\w-]+|[0-9a-f]{8}-[0-9a-f-]{27})$/i.test(id)) return Object.assign(document.createElement('code'), { textContent: id });
     const button = Object.assign(document.createElement('button'), { type: 'button', className: 'id', textContent: id.slice(0, 8), title: `Follow request ${id}` });
     button.onclick = () => showRequest(id);
     return button;

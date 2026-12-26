@@ -171,6 +171,7 @@ input[type="range"]::-moz-range-thumb { box-sizing: border-box; width: 1.7rem; h
 .answer:not(:empty) { margin-top: 1.4rem; }
 .answer p, .answer ul { margin: 0 0 0.7rem; max-width: 70ch; }
 .answer ul { padding-left: 1.2rem; }
+.answer .by { margin-top: 1rem; font-size: 1rem; font-weight: 400; }
 .answer .cause { font-size: 1.6rem; line-height: 1.25; }
 .answer button.id { padding: 0.1rem 0.45rem; margin: 0 0.3rem 0.3rem 0; background: transparent; color: var(--ink); border: 1px solid var(--ink); font-weight: 400; font-size: 0.95rem; }
 .answer button.id:hover { background: var(--ink); color: #fff; }

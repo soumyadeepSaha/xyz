@@ -118,7 +118,8 @@ type Diagnosis struct {
 	Pipeline     Pipeline          `json:"pipeline"`
 	SampleTraces []string          `json:"sample_traces"`
 	NearestSpike *Spike            `json:"nearest_spike,omitempty"` // set when nothing failed at the minute asked about
-	Mode         string            `json:"mode"`
+	Mode         string            `json:"mode"`                    // rules | ai
+	Model        string            `json:"model,omitempty"`         // the AI model that worded the answer
 	ToolCalls    []ToolCall        `json:"tool_calls,omitempty"`
 }
 

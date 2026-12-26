@@ -250,14 +250,14 @@ sequenceDiagram
   participant O as ops-copilot
   participant L as Redis ops:logs
   participant M as ops.metric_points
-  participant C as Claude (optional)
+  participant C as AI model, any provider (optional)
   E->>G: POST /api/ops/ask
   G->>O: question
   Note over O: read the time, pick the window and the 10 min before
   O->>L: warnings, errors and change events
   O->>M: rates and p95, window against baseline
   Note over O: group errors, match known causes, rank them
-  opt ANTHROPIC_API_KEY is set
+  opt an AI model is set up
     O->>C: evidence + the same tools
     C-->>O: clearer wording, more evidence
   end
@@ -267,6 +267,30 @@ sequenceDiagram
 Ask it *"why did checkout errors spike at 20:03?"* and it compares windows, finds the new error signature and the
 change that preceded it, and answers with evidence. Times are Indian time. If nothing went wrong at 20:03, it says so and
 names the nearest failures instead.
+
+**What "AI" means here.** By default there is no AI model: the copilot is a rules engine that calculates. It compares numbers,
+groups log lines and matches them against failures it knows. So it is free, instant, repeatable and cannot make things up,
+but a kind of failure it has no rule for gets a plainer answer. The live site runs this way, and every answer says how it was
+made.
+
+### Plug in any AI model
+Set three values and restart. The rules still run first; the model gets their evidence and the same tools (metrics, errors,
+one request's logs, queues), may look further, and words the answer. If it fails, is slow or the day's allowance is used up,
+the rules answer stands.
+
+| Provider | `AI_BASE_URL` | `AI_API_FORMAT` |
+|---|---|---|
+| OpenAI | `https://api.openai.com/v1` | `openai` (default) |
+| Google Gemini | `https://generativelanguage.googleapis.com/v1beta/openai` | `openai` |
+| Groq | `https://api.groq.com/openai/v1` | `openai` |
+| Ollama, on your own machine, no key | `http://localhost:11434/v1` | `openai` |
+| Anthropic | `https://api.anthropic.com/v1` | `anthropic` |
+| any other with chat completions and tool calls | its base URL | `openai` |
+
+`AI_MODEL` is the model's name at that provider and `AI_API_KEY` its key. `AI_DAILY_LIMIT` (200) caps the questions a day that
+reach the model, because the page is public. Another API format is one Go method: `Provider` in
+[`internal/ops/ai.go`](internal/ops/ai.go). Tests run both formats against stand-in providers; no real provider account has
+been used with it yet. The same tools are also an MCP server (`blinkut mcp`), so any MCP client can use them with its own model.
 
 | More detail | |
 |---|---|
@@ -289,7 +313,7 @@ names the nearest failures instead.
 | Broker / cache / limits | **Redis 7** via go-redis/v9: Streams (event bus, 16 partitions, consumer groups), Lua (rate limit, waiting room), cache |
 | Auth | golang-jwt/v5 — user JWT at the edge, audience-scoped 60 s internal JWTs between services |
 | Observability | `log/slog` JSON logs with correlation ids, Prometheus `client_golang` RED metrics, Grafana dashboard |
-| AI ops | rules engine + Claude (Messages API, tool use), MCP server over stdio |
+| AI ops | rules engine; optional AI model of any provider (tool use); MCP server over stdio |
 | Tests | `go test -race` (unit, integration on real Postgres/Redis, event contract tests, in-process e2e), k6 load test, chaos test, deployment rehearsal |
 | Deploy | distroless Docker image, docker-compose, Helm chart, Render blueprint, GitHub Actions |
 
@@ -344,8 +368,8 @@ image, put it in a registry the cluster can read, and set `image.repository` in 
 
 **Settings:** every one has a default that works locally. [`.env.example`](.env.example) lists them with an explanation. There
 are no real secrets in this repo: `whsec_aiopen_r2_test` is the test secret from the hackathon brief, and `deploy/gcp`
-creates its own random keys on the server. Leave `ANTHROPIC_API_KEY` empty on a public site, because `/api/ops/ask` is
-open to everyone; the copilot works without it.
+creates its own random keys on the server. The AI settings are empty: the copilot works
+without a model, and `/api/ops/ask` is open to everyone, so use a free or capped key if you [plug one in](#plug-in-any-ai-model).
 
 ## Test logins
 
@@ -414,7 +438,7 @@ Not built: real payments, real SMS or email (notifications are only saved), user
 | **M4** event-driven sync | `internal/platform/events`, `internal/catalog` | transactional outbox (no dual writes), relay leader, 16 ordered partitions, idempotent version-guarded consumers, read model < 1 s, replay (rewind / atomic rebuild) |
 | **M5** spike protection | `internal/gateway` | one-round-trip Lua edge admission (sold-out fast path, per-user token bucket, FIFO waiting room), in-flight cap, circuit breakers, bulkheads, paid orders first, event-invalidated L1/L2 cache + stale-if-error; catalog never calls inventory |
 | **M6** load test | `loadtest/flash-sale.js` | k6: browse + flash scenarios, reserve → checkout → double-tap retry; reports req/s, p95, error rate and audited **oversell count** (threshold `==0`); same run reproducible in CI |
-| **M7** observability & AI ops | `internal/platform/logx`, `internal/platform/metrics`, `internal/ops` | correlation ids across HTTP, events and the PSP round-trip; RED + business metrics; Grafana + built-in dashboard; AI copilot (rules engine + Claude tool use) and an MCP server |
+| **M7** observability & AI ops | `internal/platform/logx`, `internal/platform/metrics`, `internal/ops` | correlation ids across HTTP, events and the PSP round-trip; RED + business metrics; Grafana + built-in dashboard; AI copilot (rules engine, plus any AI model if one is plugged in) and an MCP server |
 | **G1** chaos | `blinkut chaos` | SIGKILL a consumer mid-flow → lease takeover + `XAUTOCLAIM` → 0 events lost (runs in CI) |
 | **G2** DLQ + replay | `blinkut dlq list\|replay <group>` | poison events → `dlq:<group>` after 5 attempts |
 | **Bonus** | | nearest-store fulfilment (`POST /api/cart/reserve-nearest`), restock suggestions from sales velocity (`GET /api/stores/:id/restock-suggestions`), Helm chart + Kubernetes manifests |
@@ -443,7 +467,7 @@ Used **Claude** (Anthropic) as a coding agent for the code, tests and docs.
 | Data access | asked for goose migrations and an ORM-style layer, then chose sqlc with pgx |
 | Rewrite | had the first version replaced completely, so that two versions would not live side by side |
 | How judges use it | asked how people without a terminal would try the project; the front page came out of that |
-| AI assistant | asked how anyone could use it for free; it works without a paid key |
+| AI assistant | asked how anyone could use it for free, so it works without a paid key; then had it opened to any AI provider instead of one, with the docs saying plainly what is rules and what is AI |
 | Quality | asked for reviews before deploying, more than once, and approved the fixes: Redis filling up, paid orders refunded under overload, webhook formats, random declines, the load test's size, Indian time in the AI's answers |
 | Submission | set the checklist for this README and the architecture notes, and the plain style of the commit messages |
 | Documentation | asked for the project name, the diagrams, flowcharts and sequence diagrams, and a study guide; edited this README |
@@ -470,4 +494,4 @@ tests caught these:
 See `.env.example`. Notable: `EVAL_ENABLED` (test hooks), `PAYMENT_WEBHOOK_SECRET` (default `whsec_aiopen_r2_test`),
 `RESERVATION_TTL_SEC`, `PAYMENT_TIMEOUT_SEC`, `FLASH_ADMIT_PER_SEC`, `USER_RATE_PER_SEC`, `PER_SKU_CONCURRENCY`, `CHECKOUT_CONCURRENCY`, `STREAM_KEEP_SEC`,
 `PAYMENT_RECHECK_MS`, `DB_MAX_CONNS` (0 = fit to the server), `REDIS_POOL`, `CLIENT_IP_HEADER`, `DEMO_TOKEN`,
-`ANTHROPIC_API_KEY` (optional), `OPS_TIMEZONE` (default Asia/Kolkata).
+`AI_BASE_URL`, `AI_MODEL`, `AI_API_KEY`, `AI_API_FORMAT`, `AI_DAILY_LIMIT` (optional), `OPS_TIMEZONE` (default Asia/Kolkata).

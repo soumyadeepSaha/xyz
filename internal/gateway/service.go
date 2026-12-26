@@ -708,7 +708,7 @@ func (s *Service) opsAsk(w http.ResponseWriter, r *http.Request) error {
 	if err := s.opsGuard(r); err != nil {
 		return err
 	}
-	// Each question scans the logs (and may call an LLM), so it has its own small per-IP allowance.
+	// Each question scans the logs (and may call an AI model), so it has its own small per-IP allowance.
 	if err := s.rateLimit(r.Context(), "ip:"+s.clientIP(r)+":ask", 0.5, 10, "ask_ip"); err != nil {
 		return err
 	}

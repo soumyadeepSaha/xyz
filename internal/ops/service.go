@@ -30,7 +30,7 @@ type Service struct {
 	server  *httpx.Server
 	scraper *Scraper
 	tools   *Toolbox
-	llm     *LLM
+	ai      *AI
 	log     *slog.Logger
 }
 
@@ -46,7 +46,11 @@ func New(cfg config.Config, pool *pgxpool.Pool, rdb *redis.Client, a *auth.Autho
 			"gateway": "http://127.0.0.1:" + strconv.Itoa(cfg.Ports.Gateway), "inventory": cfg.URLs.Inventory, "checkout": cfg.URLs.Checkout,
 			"catalog": cfg.URLs.Catalog, "payment-mock": cfg.URLs.Payment, "notification": cfg.URLs.Notification,
 		}},
-		llm: &LLM{APIKey: cfg.AnthropicKey, Model: cfg.AnthropicModel, TZ: cfg.OpsTimezone, HC: &http.Client{}, Tools: tools},
+		ai: &AI{Model: cfg.AIModel, TZ: cfg.OpsTimezone, Tools: tools, Redis: rdb, DailyLimit: cfg.AIDailyLimit},
+	}
+	var err error
+	if s.ai.Provider, err = NewProvider(cfg.AIFormat, cfg.AIBaseURL, cfg.AIKey, cfg.AIModel); err != nil {
+		log.Warn("AI settings ignored, answering by rules", "event", "ai_settings_invalid", "err", err.Error())
 	}
 	if gw := lookupEnv("GATEWAY_URL"); gw != "" {
 		s.scraper.Services["gateway"] = gw
@@ -107,7 +111,7 @@ func (s *Service) guarded(h httpx.Handler) httpx.Handler {
 	}
 }
 
-// Ask answers an incident question: rules engine always; Claude refines when configured.
+// Ask answers an incident question: the rules engine always, then an AI model if one is set up.
 func (s *Service) Ask(ctx context.Context, question string) (*Diagnosis, error) {
 	if question == "" || len(question) > 500 {
 		return nil, apperr.BadRequest("question (<=500 chars) required")
@@ -116,11 +120,11 @@ func (s *Service) Ask(ctx context.Context, question string) (*Diagnosis, error) 
 	if err != nil {
 		return nil, err
 	}
-	answer, calls, err := s.llm.Answer(ctx, question, d)
+	answer, calls, err := s.ai.Answer(ctx, question, d)
 	if err != nil {
-		s.log.WarnContext(ctx, "LLM unavailable, returning rules-based diagnosis", "event", "llm_fallback", "err", err.Error())
+		s.log.WarnContext(ctx, "AI model unavailable, answering by rules", "event", "ai_fallback", "err", err.Error())
 	} else if answer != "" {
-		d.RulesAnswer, d.Answer, d.Mode, d.ToolCalls = d.Answer, answer, "llm", calls
+		d.RulesAnswer, d.Answer, d.Mode, d.Model, d.ToolCalls = d.Answer, answer, "ai", s.ai.Model, calls
 	}
 	return d, nil
 }

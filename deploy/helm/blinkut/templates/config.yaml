@@ -6,6 +6,10 @@ data:
   REDIS_URL: {{ .Values.redisUrl | quote }}
   EVAL_ENABLED: {{ .Values.evalEnabled | quote }}
   OPS_TIMEZONE: {{ .Values.opsTimezone | quote }}
+  AI_API_FORMAT: {{ .Values.ai.format | quote }}
+  AI_BASE_URL: {{ .Values.ai.baseUrl | quote }}
+  AI_MODEL: {{ .Values.ai.model | quote }}
+  AI_DAILY_LIMIT: {{ .Values.ai.dailyLimit | quote }}
   INVENTORY_URL: "http://{{ .Release.Name }}-inventory:8082"
   CHECKOUT_URL: "http://{{ .Release.Name }}-checkout:8083"
   CATALOG_URL: "http://{{ .Release.Name }}-catalog:8081"
@@ -22,5 +26,5 @@ stringData:
   JWT_SECRET: {{ .Values.secrets.jwtSecret | quote }}
   INTERNAL_JWT_SECRET: {{ .Values.secrets.internalJwtSecret | quote }}
   PAYMENT_WEBHOOK_SECRET: {{ .Values.secrets.paymentWebhookSecret | quote }}
-  ANTHROPIC_API_KEY: {{ .Values.secrets.anthropicApiKey | quote }}
+  AI_API_KEY: {{ .Values.secrets.aiApiKey | quote }}
   DEMO_TOKEN: {{ .Values.secrets.demoToken | quote }}

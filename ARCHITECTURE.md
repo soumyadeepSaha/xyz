@@ -26,7 +26,7 @@ flowchart LR
   OBC -->|relay leader| RO[[Redis Streams<br/>stream:orders:p0..p15]]
   RS -->|group catalog| CAT
   RO -->|group notification| NW[notification worker]
-  GW & INV & CO & CAT & NW & PSP -. logs + /metrics .-> OPS[ops-copilot :8085<br/>RCA · Claude · MCP · dashboard]
+  GW & INV & CO & CAT & NW & PSP -. logs + /metrics .-> OPS[ops-copilot :8085<br/>RCA by rules · optional AI model · MCP · dashboard]
 ```
 
 Each service owns a Postgres **schema** (`inventory`, `checkout`, `catalog`, `notification`, `ops`) and never touches
@@ -269,8 +269,10 @@ them can produce an oversell, a double charge or a double confirm.
   that window with the 10 minutes before it, groups the errors, finds unusual metrics and "what changed", and matches
   known failure patterns (provider outage, slow inventory, no free connections, full Redis, load spike, pipeline
   failures). The answer has the cause, its evidence, the first error, the peak minute and what to do. Asked about a
-  quiet minute, it says so and names the nearest failures of the last 24 hours. It works by rules on its own; with
-  `ANTHROPIC_API_KEY` set, Claude uses the same tools to word the answer and look further.
+  quiet minute, it says so and names the nearest failures of the last 24 hours. This is a
+  rules engine: no AI model is involved unless one is set up. Then a model of any provider gets the evidence and the same
+  tools, looks further and words the answer; if it fails, the rules answer stands. The model sits behind one interface
+  (`Provider`) with two adapters, the widely used chat completions format and Anthropic's. Every answer says which it was.
 
 ## 11. Trade-offs
 
@@ -282,6 +284,6 @@ them can produce an oversell, a double charge or a double confirm.
 | Catalog reads its own copy | asking inventory each time | browsing survives an inventory outage | stock on the page can be about a second old; the reserve is what counts |
 | Refusing with 429 | queueing everybody | those who get in are served quickly | some buyers have to try again |
 | One Go program for all roles | a program per service | one image to build and test; runs as one process or as seven | a change to one service rebuilds all |
-| Rules first, Claude optional | Claude for every answer | free, instant and repeatable answers on a public page | unknown kinds of failure get a plainer answer |
+| Rules first, any AI model optional | an AI model for every answer | free, instant and repeatable answers on a public page | unknown kinds of failure get a plainer answer |
 | SQL with sqlc | an ORM | the one statement that matters is exactly as written, and types are checked | queries have to be written by hand |
 | Practice payment provider | a real one | delayed, lost, repeated and declined payments on demand | no real money moves |

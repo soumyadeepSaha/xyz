@@ -47,7 +47,8 @@ type Config struct {
 	FlashAdmitPerSec, FlashAdmitBurst    float64
 	MaxInFlight                          int64
 	UpstreamTimeout                      time.Duration
-	AnthropicKey, AnthropicModel         string
+	AIFormat, AIBaseURL, AIKey, AIModel  string // optional AI model for the ops copilot; empty = rules only
+	AIDailyLimit                         int64
 	ScrapeInterval                       time.Duration
 	LogSampleRate, HTTPLogSample         float64
 	OpsTimezone, OpsToken                string
@@ -154,8 +155,11 @@ func Load() Config {
 		FlashAdmitBurst:      num("FLASH_ADMIT_BURST", 1600),
 		MaxInFlight:          int64(integer("GATEWAY_MAX_INFLIGHT", 2000)),
 		UpstreamTimeout:      ms("UPSTREAM_TIMEOUT_MS", 3000),
-		AnthropicKey:         str("ANTHROPIC_API_KEY", ""),
-		AnthropicModel:       str("ANTHROPIC_MODEL", "claude-sonnet-5-6"),
+		AIFormat:             str("AI_API_FORMAT", "openai"),
+		AIBaseURL:            str("AI_BASE_URL", ""),
+		AIKey:                str("AI_API_KEY", ""),
+		AIModel:              str("AI_MODEL", ""),
+		AIDailyLimit:         int64(integer("AI_DAILY_LIMIT", 200)),
 		ScrapeInterval:       ms("OPS_SCRAPE_INTERVAL_MS", 5000),
 		LogSampleRate:        num("OPS_LOG_SAMPLE_RATE", 0.05),
 		HTTPLogSample:        num("LOG_HTTP_SAMPLE", 0.02),

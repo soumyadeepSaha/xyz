@@ -11,7 +11,7 @@ import (
 	"github.com/soumyadeepSaha/xyz/internal/ops/opsdb"
 )
 
-// Tool is shared by the Claude copilot (tool use) and the MCP server.
+// Tool is shared by the optional AI model (tool use) and the MCP server.
 type Tool struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`

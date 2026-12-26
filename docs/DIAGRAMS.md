@@ -178,16 +178,22 @@ classDiagram
   class Toolbox {
     +Run(tool, input)
   }
-  class LLM {
+  class AI {
     <<optional>>
     +Answer(question, rules)
   }
+  class Provider {
+    <<interface>>
+    +Chat(system, turns, tools) Reply
+  }
+  class openAIFormat
+  class anthropicFormat
   class Diagnosis {
     +headline
     +findings
     +top_error_signatures
     +changes
-    +mode rules or llm
+    +mode rules or ai
   }
   Relay ..> Envelope : publishes
   Consumer ..> Envelope : reads
@@ -195,8 +201,11 @@ classDiagram
   NotificationWorker *-- Consumer : group notification
   OpsService *-- Scraper
   OpsService *-- Toolbox
-  OpsService *-- LLM
-  LLM --> Toolbox : same tools
+  OpsService *-- AI
+  AI --> Toolbox : same tools
+  AI --> Provider : if one is set up
+  Provider <|.. openAIFormat
+  Provider <|.. anthropicFormat
   OpsService ..> Diagnosis : returns
 ```
 
@@ -449,14 +458,14 @@ sequenceDiagram
   participant O as ops-copilot
   participant L as Redis ops:logs
   participant M as ops.metric_points
-  participant C as Claude (optional)
+  participant C as AI model, any provider (optional)
   E->>G: POST /api/ops/ask
   G->>O: question
   Note over O: read the time, pick the window and the 10 min before
   O->>L: warnings, errors and change events
   O->>M: rates and p95, window against baseline
   Note over O: group errors, match known causes, rank them
-  opt ANTHROPIC_API_KEY is set
+  opt an AI model is set up
     O->>C: evidence + the same tools
     C-->>O: clearer wording, more evidence
   end

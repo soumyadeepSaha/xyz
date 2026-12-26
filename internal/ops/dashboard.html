@@ -42,7 +42,7 @@ async function refresh(){const m=document.getElementById('win').value;const s=aw
  document.getElementById('ts').textContent='updated '+new Date().toLocaleTimeString()}
 async function ask(){const a=document.getElementById('a');a.textContent='thinking…';
  const r=await (await fetch('/api/ops/ask'+(tok?'?token='+tok:''),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({question:document.getElementById('q').value})})).json();
- a.innerHTML=md((r.mode==='llm'?'**Answered by Claude**\n\n':'**Answered by the rules engine**\n\n')+(r.answer||r.message||'No answer'))}
+ a.innerHTML=md((r.mode==='ai'?'**Answered by '+r.model+', after the rules engine**\n\n':'**Answered by the rules engine, without an AI model**\n\n')+(r.answer||r.message||'No answer'))}
 // Escape first, then allow only bold, code and bullets: log text can contain anything.
 function md(t){return t.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])).replace(/\*\*(.+?)\*\*/g,'<b>$1</b>').replace(/`([^`]+)`/g,'<code>$1</code>').replace(/^- /gm,'• ')}
 refresh();setInterval(refresh,5000);

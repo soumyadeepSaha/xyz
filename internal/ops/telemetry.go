@@ -1,6 +1,6 @@
 // Package ops is the AI ops copilot: it scrapes every service's /metrics into derived series (rates, p95),
 // reads the shipped structured logs, and answers incident questions with evidence (rules engine), optionally
-// refined by Claude with tool use. The same tools are exposed over MCP.
+// refined by an AI model of any provider with tool use. The same tools are exposed over MCP.
 package ops
 
 import (

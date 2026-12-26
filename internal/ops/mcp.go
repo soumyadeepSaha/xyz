@@ -8,7 +8,7 @@ import (
 )
 
 // ServeMCP runs a Model Context Protocol server over stdio (JSON-RPC 2.0, newline-delimited) exposing the
-// copilot tools. Add to Claude Desktop / Claude Code:
+// copilot tools to any MCP client. The usual entry in a client's settings:
 //
 //	{"mcpServers":{"blinkut-ops":{"command":"blinkut","args":["mcp"],"env":{"DATABASE_URL":"…","REDIS_URL":"…"}}}}
 func ServeMCP(ctx context.Context, tb *Toolbox, in io.Reader, out io.Writer) error {

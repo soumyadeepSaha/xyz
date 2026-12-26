@@ -37,7 +37,8 @@ On the live site: `BASE_URL=https://<your-url> DEMO_TOKEN=<token> blinkut incide
 It prints the copilot's answer to "why did checkout errors spike at HH:MM?": the change event, first error, peak
 minute, error signatures (`upstream_failure: inventory hold timeout`, `HTTP 503 POST /internal/checkout`), the
 inventory p95 jump, actions, and correlation ids to trace (`GET /api/ops/trace/<id>`).
-Same tools over MCP for Claude Desktop / Claude Code:
+This answer is worked out by rules. Any AI model can be plugged in to word it and look further (README, "Plug in any AI model").
+Same tools over MCP, for any MCP client:
 ```json
 { "mcpServers": { "blinkut-ops": { "command": "blinkut", "args": ["mcp"],
   "env": { "DATABASE_URL": "postgres://postgres:postgres@localhost:5432/blinkut", "REDIS_URL": "redis://localhost:6379" } } } }

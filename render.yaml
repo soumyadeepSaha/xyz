@@ -39,8 +39,8 @@ services:
       - { key: DEMO_TOKEN, generateValue: true }
       - { key: JWT_SECRET, generateValue: true }
       - { key: INTERNAL_JWT_SECRET, generateValue: true }
-      # ANTHROPIC_API_KEY is left out on purpose: /api/ops/ask is public, so a key here lets anyone spend it.
-      # The copilot answers with its rules engine without one.
+      # The copilot answers by rules here. To plug in an AI model, set AI_BASE_URL, AI_MODEL and AI_API_KEY in the dashboard.
+      # /api/ops/ask is public, so use a free or capped key; AI_DAILY_LIMIT (200) also limits what visitors can spend.
       - key: DATABASE_URL
         fromDatabase: { name: blinkut-db, property: connectionString }
       - key: REDIS_URL
